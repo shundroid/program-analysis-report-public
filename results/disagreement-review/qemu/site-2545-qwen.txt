@@ -1,0 +1,6 @@
+{
+  "reason": "The indirect call invokes `rs->printf_func`. The only visible assignment to this field is in `readline_init`, which is called in `monitor_init_hmp` with `monitor_readline_printf` as the argument. No other assignments to `printf_func` are present in the supplied code, so only this function is supported as a target.",
+  "targets": [
+    "monitor_readline_printf"
+  ]
+}

@@ -1,0 +1,173 @@
+{
+  "model": "qwen3.8:27b",
+  "overall": {
+    "kallgraph": {
+      "attempted": 8,
+      "answered": 8,
+      "complete_answered": 8,
+      "complete_sites": 8,
+      "exact": 0,
+      "tp": 8,
+      "fp": 8,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1.0,
+      "partial_known_fn": 0
+    },
+    "llm_fragment": {
+      "attempted": 8,
+      "answered": 8,
+      "complete_answered": 8,
+      "complete_sites": 8,
+      "exact": 8,
+      "tp": 8,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "partial_known_fn": 0
+    }
+  },
+  "benchmarks": {
+    "path.c": {
+      "kallgraph": {
+        "attempted": 1,
+        "answered": 1,
+        "complete_answered": 1,
+        "complete_sites": 1,
+        "exact": 0,
+        "tp": 1,
+        "fp": 1,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      },
+      "llm_fragment": {
+        "attempted": 1,
+        "answered": 1,
+        "complete_answered": 1,
+        "complete_sites": 1,
+        "exact": 1,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      }
+    },
+    "context.c": {
+      "kallgraph": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 0,
+        "tp": 2,
+        "fp": 2,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      },
+      "llm_fragment": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 2,
+        "tp": 2,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      }
+    },
+    "array.c": {
+      "kallgraph": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 0,
+        "tp": 2,
+        "fp": 2,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      },
+      "llm_fragment": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 2,
+        "tp": 2,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      }
+    },
+    "flow.c": {
+      "kallgraph": {
+        "attempted": 1,
+        "answered": 1,
+        "complete_answered": 1,
+        "complete_sites": 1,
+        "exact": 0,
+        "tp": 1,
+        "fp": 1,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      },
+      "llm_fragment": {
+        "attempted": 1,
+        "answered": 1,
+        "complete_answered": 1,
+        "complete_sites": 1,
+        "exact": 1,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      }
+    },
+    "type-shortcut.c": {
+      "kallgraph": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 0,
+        "tp": 2,
+        "fp": 2,
+        "fn": 0,
+        "precision": 0.5,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      },
+      "llm_fragment": {
+        "attempted": 2,
+        "answered": 2,
+        "complete_answered": 2,
+        "complete_sites": 2,
+        "exact": 2,
+        "tp": 2,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "partial_known_fn": 0
+      }
+    }
+  }
+}

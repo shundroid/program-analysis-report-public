@@ -1,0 +1,6 @@
+{
+  "reason": "The indirect call invokes `curr->arch.paging.mode->shadow.guess_wrmap`. The code shows `sh_paging_mode` (defined in multi.c) initializes this field to `sh_guess_wrmap`. While `hap_paging_real_mode` is also assigned to `paging.mode`, its definition omits the `shadow` field, implying a null pointer, and no other `guess_wrmap` implementations are provided in the excerpt.",
+  "targets": [
+    "sh_guess_wrmap"
+  ]
+}

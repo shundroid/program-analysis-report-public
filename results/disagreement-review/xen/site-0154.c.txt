@@ -1,0 +1,2013 @@
+/* File: arch/x86/domain.c, starting at line 2036 */
+void context_switch(struct vcpu *prev, struct vcpu *next)
+{
+    unsigned int cpu = smp_processor_id();
+    struct cpu_info *info = get_cpu_info();
+    const struct domain *prevd = prev->domain, *nextd = next->domain;
+    unsigned int dirty_cpu = read_atomic(&next->dirty_cpu);
+    ASSERT(prev != next);
+    ASSERT(local_irq_is_enabled());
+    info->use_pv_cr3 = false;
+    info->xen_cr3 = 0;
+    if ( unlikely(dirty_cpu != cpu) && dirty_cpu != VCPU_CPU_CLEAN )
+    {
+        /* Remote CPU calls __sync_local_execstate() from flush IPI handler. */
+        flush_mask(cpumask_of(dirty_cpu), FLUSH_VCPU_STATE);
+        ASSERT(!vcpu_cpu_dirty(next));
+    }
+    _update_runstate_area(prev);
+    vpmu_switch_from(prev);
+    np2m_schedule(NP2M_SCHEDLE_OUT);
+    if ( is_hvm_domain(prevd) && !list_empty(&prev->arch.hvm.tm_list) )
+        pt_save_timer(prev);
+    local_irq_disable();
+    set_current(next);
+}
+
+/* File: arch/x86/e820.c, starting at line 37 */
+struct e820map e820;
+struct e820map __initdata e820_raw;
+
+/* File: arch/x86/include/asm/apic.h, starting at line 201 */
+#define NMI_NONE	0
+
+/* File: arch/x86/include/asm/cache.h, starting at line 12 */
+#define __read_mostly __section(".data.read_mostly")
+
+/* File: arch/x86/include/asm/config.h, starting at line 108 */
+#define PML4_ENTRY_BITS  39
+#define PML4_ENTRY_BYTES (_AC(1,UL) << PML4_ENTRY_BITS)
+#define PML4_ADDR(_slot)                              \
+    (((_AC(_slot, UL) >> 8) * _AC(0xffff000000000000,UL)) | \
+     (_AC(_slot, UL) << PML4_ENTRY_BITS))
+#define DIRECTMAP_VIRT_START    (PML4_ADDR(262))
+#define DIRECTMAP_SIZE          (PML4_ENTRY_BYTES * (511 - 262))
+
+/* File: arch/x86/include/asm/current.h, starting at line 38 */
+struct cpu_info {
+    unsigned int processor_id;
+    struct vcpu *current_vcpu;
+    unsigned long per_cpu_offset;
+    unsigned long cr4;
+    unsigned long xen_cr3;
+    bool         use_pv_cr3;
+};
+static inline struct cpu_info *get_cpu_info(void)
+{
+#ifdef __clang__
+    /* Clang complains that sp in the else case is not initialised. */
+    unsigned long sp;
+    asm ( "mov %%rsp, %0" : "=r" (sp) );
+#else
+    register unsigned long sp asm("rsp");
+#endif
+
+    return get_cpu_info_from_stack(sp);
+}
+
+/* File: arch/x86/include/asm/domain.h, starting at line 243 */
+struct paging_vcpu {
+    const struct paging_mode *mode;
+    unsigned int last_write_emul_ok:1;
+    struct shadow_vtlb *vtlb;
+    spinlock_t          vtlb_lock;
+    struct shadow_vcpu shadow;
+};
+struct arch_vcpu
+    unsigned long      flags; /* TF_ */
+    union {
+    pagetable_t guest_table_user;       /* (MFN) x86/64 user-space pagetable */
+    pagetable_t guest_table;            /* (MFN) guest notion of cr3 */
+    unsigned long cr3;                  /* (MA) value to install in HW CR3 */
+    struct paging_vcpu paging;
+};
+
+/* File: arch/x86/include/asm/paging.h, starting at line 87 */
+struct shadow_paging_mode {
+    int           (*guess_wrmap           )(struct vcpu *v, 
+                                            unsigned long vaddr, mfn_t gmfn);
+    unsigned int shadow_levels;
+};
+struct paging_mode {
+    unsigned int guest_levels;
+    struct shadow_paging_mode shadow;
+};
+
+/* File: arch/x86/include/asm/percpu.h, starting at line 11 */
+#define per_cpu(var, cpu)  \
+    (*RELOC_HIDE(&per_cpu__##var, __per_cpu_offset[cpu]))
+
+/* File: arch/x86/include/asm/processor.h, starting at line 55 */
+#define XEN_MINIMAL_CR4 (X86_CR4_PGE | X86_CR4_PAE)
+
+/* File: arch/x86/include/asm/x86-defns.h, starting at line 60 */
+#define X86_CR4_PAE        0x00000020 /* enable physical address extensions */
+#define X86_CR4_PGE        0x00000080 /* enable global pages */
+
+/* File: arch/x86/include/asm/x86_64/page.h, starting at line 49 */
+static inline void *__maddr_to_virt(unsigned long ma)
+{
+    /* Offset in the direct map, accounting for pdx compression */
+    unsigned long va_offset = maddr_to_directmapoff(ma);
+
+    ASSERT(va_offset < DIRECTMAP_SIZE);
+    return (void *)(DIRECTMAP_VIRT_START + va_offset);
+}
+
+/* File: arch/x86/mm.c, starting at line 151 */
+struct rangeset *__read_mostly mmio_ro_ranges;
+
+/* File: arch/x86/mm/hap/hap.c, starting at line 664 */
+static const struct paging_mode hap_paging_real_mode;
+void hap_vcpu_init(struct vcpu *v)
+{
+    v->arch.paging.mode = &hap_paging_real_mode;
+}
+static void cf_check hap_update_paging_modes(struct vcpu *v)
+{
+    struct domain *d = v->domain;
+    unsigned long cr3_gfn = v->arch.hvm.guest_cr[3] >> PAGE_SHIFT;
+    p2m_type_t t;
+
+    /* We hold onto the cr3 as it may be modified later, and
+     * we need to respect lock ordering. No need for 
+     * checks here as they are performed by vmx_load_pdptrs
+     * (the potential user of the cr3) */
+    (void)get_gfn(d, cr3_gfn, &t);
+    paging_lock(d);
+
+    v->arch.paging.mode = hap_paging_get_mode(v);
+
+    if ( pagetable_is_null(v->arch.hvm.monitor_table) )
+    {
+        mfn_t mmfn = hap_make_monitor_table(v);
+
+        if ( mfn_eq(mmfn, INVALID_MFN) )
+            goto unlock;
+        v->arch.hvm.monitor_table = pagetable_from_mfn(mmfn);
+        make_cr3(v, mmfn);
+        hvm_update_host_cr3(v);
+    }
+
+    /* CR3 is effectively updated by a mode change. Flush ASIDs, etc. */
+    hap_update_cr3(v, false);
+
+ unlock:
+    paging_unlock(d);
+    put_gfn(d, cr3_gfn);
+}
+static const struct paging_mode hap_paging_real_mode = {
+    .guest_levels           = 1
+};
+
+/* File: arch/x86/mm/paging.c, starting at line 664 */
+void paging_vcpu_init(struct vcpu *v)
+{
+    if ( hap_enabled(v->domain) )
+        hap_vcpu_init(v);
+    else
+        shadow_vcpu_init(v);
+}
+
+/* File: arch/x86/mm/shadow/common.c, starting at line 70 */
+DEFINE_PER_CPU(uint32_t,trace_shadow_path_flags);
+void shadow_vcpu_init(struct vcpu *v)
+{
+    for ( i = 0; i < SHADOW_OOS_PAGES; i++ )
+    {
+        v->arch.paging.shadow.oos[i] = INVALID_MFN;
+        v->arch.paging.shadow.oos_snapshot[i] = INVALID_MFN;
+        for ( j = 0; j < SHADOW_OOS_FIXUPS; j++ )
+            v->arch.paging.shadow.oos_fixup[i].smfn[j] = INVALID_MFN;
+    }
+    v->arch.paging.mode = is_hvm_vcpu(v) ?
+                          &SHADOW_INTERNAL_NAME(sh_paging_mode, 3) :
+                          &SHADOW_INTERNAL_NAME(sh_paging_mode, 4);
+}
+static int oos_remove_write_access(struct vcpu *v, mfn_t gmfn,
+                                   struct oos_fixup *fixup)
+{
+    struct domain *d = v->domain;
+    int ftlb = 0;
+    ftlb |= oos_fixup_flush_gmfn(v, gmfn, fixup);
+    switch ( sh_remove_write_access(d, gmfn, 0, 0) )
+    {
+    default:
+    case 0:
+        break;
+
+    case 1:
+        ftlb |= 1;
+        break;
+
+    case -1:
+        /* An unfindable writeable typecount has appeared, probably via a
+         * grant table entry: can't shoot the mapping, so try to unshadow
+         * the page.  If that doesn't work either, the guest is granting
+         * his pagetables and must be killed after all.
+         * This will flush the tlb, so we can return with no worries. */
+        shadow_remove_all_shadows(d, gmfn);
+        return 1;
+    }
+}
+int sh_remove_write_access(struct domain *d, mfn_t gmfn,
+                           unsigned int level,
+                           unsigned long fault_addr)
+{
+    struct page_info *pg = mfn_to_page(gmfn);
+    struct vcpu *curr = current;
+    ASSERT(paging_locked_by_me(d));
+    if ( !shadow_mode_refcounts(d) )
+        return 0;
+    if ( (sh_mfn_is_a_page_table(gmfn)
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+         /* Unless they've been allowed to go out of sync with their shadows */
+           && !mfn_oos_may_write(gmfn)
+#endif
+         )
+         || (pg->u.inuse.type_info & PGT_count_mask) == 0 )
+        return 0;
+    TRACE_SHADOW_PATH_FLAG(TRCE_SFLAG_WRMAP);
+    if ( (pg->u.inuse.type_info & PGT_type_mask) != PGT_writable_page )
+    {
+        printk(XENLOG_G_ERR "can't remove write access to mfn %"PRI_mfn
+               ", type_info is %"PRtype_info "\n",
+               mfn_x(gmfn), mfn_to_page(gmfn)->u.inuse.type_info);
+        domain_crash(d);
+    }
+    if ( curr->domain == d )
+    {
+        gfn_t gfn;
+        /* Heuristic: there is likely to be only one writeable mapping,
+         * and that mapping is likely to be in the current pagetable,
+         * in the guest's linear map (on non-HIGHPTE linux and windows)*/
+
+#define GUESS(_a, _h) do {                                              \
+            if ( curr->arch.paging.mode->shadow.guess_wrmap(            \
+                     curr, (_a), gmfn) )                                \
+                perfc_incr(shadow_writeable_h_ ## _h);                  \
+            if ( (pg->u.inuse.type_info & PGT_count_mask) == 0 )        \
+            {                                                           \
+                TRACE_SHADOW_PATH_FLAG(TRCE_SFLAG_WRMAP_GUESS_FOUND);   \
+                return 1;                                               \
+            }                                                           \
+        } while (0)
+
+        if ( curr->arch.paging.mode->guest_levels == 2 )
+        {
+            if ( level == 1 )
+                /* 32bit non-PAE w2k3: linear map at 0xC0000000 */
+                GUESS(0xC0000000UL + (fault_addr >> 10), 1);
+
+            /* Linux lowmem: first 896MB is mapped 1-to-1 above 0xC0000000 */
+            gfn = mfn_to_gfn(d, gmfn);
+            if ( gfn_x(gfn) < 0x38000 )
+                GUESS(0xC0000000UL + gfn_to_gaddr(gfn), 4);
+
+            /* FreeBSD: Linear map at 0xBFC00000 */
+            if ( level == 1 )
+                GUESS(0xBFC00000UL
+                      + ((fault_addr & VADDR_MASK) >> 10), 6);
+        }
+        else if ( curr->arch.paging.mode->guest_levels == 3 )
+        {
+            /* 32bit PAE w2k3: linear map at 0xC0000000 */
+            switch ( level )
+            {
+            case 1: GUESS(0xC0000000UL + (fault_addr >> 9), 2); break;
+            case 2: GUESS(0xC0600000UL + (fault_addr >> 18), 2); break;
+            }
+
+            /* Linux lowmem: first 896MB is mapped 1-to-1 above 0xC0000000 */
+            gfn = mfn_to_gfn(d, gmfn);
+            if ( gfn_x(gfn) < 0x38000 )
+                GUESS(0xC0000000UL + gfn_to_gaddr(gfn), 4);
+
+            /* FreeBSD PAE: Linear map at 0xBF800000 */
+            switch ( level )
+            {
+            case 1: GUESS(0xBF800000UL
+                          + ((fault_addr & VADDR_MASK) >> 9), 6); break;
+            case 2: GUESS(0xBFDFC000UL
+                          + ((fault_addr & VADDR_MASK) >> 18), 6); break;
+            }
+        }
+        else if ( curr->arch.paging.mode->guest_levels == 4 )
+        {
+            /* 64bit w2k3: linear map at 0xfffff68000000000 */
+            switch ( level )
+            {
+            case 1: GUESS(0xfffff68000000000UL
+                          + ((fault_addr & VADDR_MASK) >> 9), 3); break;
+            case 2: GUESS(0xfffff6fb40000000UL
+                          + ((fault_addr & VADDR_MASK) >> 18), 3); break;
+// CHECK THIS INDIRECT CALL (original line 1942, column 21)
+            case 3: GUESS(0xfffff6fb7da00000UL
+                          + ((fault_addr & VADDR_MASK) >> 27), 3); break;
+            }
+
+            /* 64bit Linux direct map at 0xffff880000000000; older kernels
+             * had it at 0xffff810000000000, and older kernels yet had it
+             * at 0x0000010000000000UL */
+            gfn = mfn_to_gfn(d, gmfn);
+            GUESS(0xffff880000000000UL + gfn_to_gaddr(gfn), 4);
+            GUESS(0xffff810000000000UL + gfn_to_gaddr(gfn), 4);
+            GUESS(0x0000010000000000UL + gfn_to_gaddr(gfn), 4);
+
+            /*
+             * 64bit Solaris kernel page map at
+             * kpm_vbase; 0xfffffe0000000000UL
+             */
+            GUESS(0xfffffe0000000000UL + gfn_to_gaddr(gfn), 4);
+
+             /* FreeBSD 64bit: linear map 0xffff800000000000 */
+             switch ( level )
+             {
+             case 1: GUESS(0xffff800000000000
+                           + ((fault_addr & VADDR_MASK) >> 9), 6); break;
+             case 2: GUESS(0xffff804000000000UL
+                           + ((fault_addr & VADDR_MASK) >> 18), 6); break;
+             case 3: GUESS(0xffff804020000000UL
+                           + ((fault_addr & VADDR_MASK) >> 27), 6); break;
+             }
+             /* FreeBSD 64bit: direct map at 0xffffff0000000000 */
+             GUESS(0xffffff0000000000 + gfn_to_gaddr(gfn), 6);
+        }
+
+#undef GUESS
+    }
+}
+static void sh_update_paging_modes(struct vcpu *v)
+{
+    struct domain *d = v->domain;
+    ASSERT(paging_locked_by_me(d));
+    if ( unlikely(!v->arch.paging.vtlb) )
+    {
+        v->arch.paging.vtlb = xzalloc_array(struct shadow_vtlb, VTLB_ENTRIES);
+        if ( unlikely(!v->arch.paging.vtlb) )
+        {
+            printk(XENLOG_G_ERR "Could not allocate vTLB space for %pv\n", v);
+            domain_crash(v->domain);
+            return;
+        }
+        spin_lock_init(&v->arch.paging.vtlb_lock);
+    }
+    if ( !(d->options & XEN_DOMCTL_CDF_oos_off) &&
+         mfn_eq(v->arch.paging.shadow.oos_snapshot[0], INVALID_MFN) )
+    {
+        int i;
+
+        if ( !shadow_prealloc(d, SH_type_oos_snapshot, SHADOW_OOS_PAGES) )
+            return;
+
+        for(i = 0; i < SHADOW_OOS_PAGES; i++)
+            v->arch.paging.shadow.oos_snapshot[i] =
+                shadow_alloc(d, SH_type_oos_snapshot, 0);
+    }
+    if ( v->arch.paging.mode )
+        sh_detach_old_tables(v);
+    if ( is_hvm_domain(d) )
+    {
+        const struct paging_mode *old_mode = v->arch.paging.mode;
+
+        ASSERT(shadow_mode_translate(d));
+        ASSERT(shadow_mode_external(d));
+
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+        /* Need to resync all our pages now, because if a page goes out
+         * of sync with paging enabled and is resynced with paging
+         * disabled, the resync will go wrong. */
+        shadow_resync_all(v);
+#endif /* OOS */
+
+        if ( !hvm_paging_enabled(v) )
+        {
+            /* When the guest has CR0.PG clear, we provide a 32-bit, non-PAE
+             * pagetable for it, mapping 4 GB one-to-one using a single l2
+             * page of 1024 superpage mappings */
+            v->arch.guest_table = d->arch.paging.shadow.unpaged_pagetable;
+            v->arch.paging.mode = &SHADOW_INTERNAL_NAME(sh_paging_mode, 2);
+        }
+        else if ( hvm_long_mode_active(v) )
+        {
+            // long mode guest...
+            v->arch.paging.mode =
+                &SHADOW_INTERNAL_NAME(sh_paging_mode, 4);
+        }
+        else if ( hvm_pae_enabled(v) )
+        {
+            // 32-bit PAE mode guest...
+            v->arch.paging.mode =
+                &SHADOW_INTERNAL_NAME(sh_paging_mode, 3);
+        }
+        else
+        {
+            // 32-bit 2 level guest...
+            v->arch.paging.mode =
+                &SHADOW_INTERNAL_NAME(sh_paging_mode, 2);
+        }
+
+        if ( pagetable_is_null(v->arch.hvm.monitor_table) )
+        {
+            mfn_t mmfn = sh_make_monitor_table(
+                             v, v->arch.paging.mode->shadow.shadow_levels);
+
+            if ( mfn_eq(mmfn, INVALID_MFN) )
+                return;
+
+            v->arch.hvm.monitor_table = pagetable_from_mfn(mmfn);
+            make_cr3(v, mmfn);
+            hvm_update_host_cr3(v);
+        }
+
+        if ( v->arch.paging.mode != old_mode )
+        {
+            SHADOW_PRINTK("new paging mode: %pv pe=%d gl=%u "
+                          "sl=%u (was g=%u s=%u)\n",
+                          v,
+                          is_hvm_domain(d) ? hvm_paging_enabled(v) : 1,
+                          v->arch.paging.mode->guest_levels,
+                          v->arch.paging.mode->shadow.shadow_levels,
+                          old_mode ? old_mode->guest_levels : 0,
+                          old_mode ? old_mode->shadow.shadow_levels : 0);
+            if ( old_mode &&
+                 (v->arch.paging.mode->shadow.shadow_levels !=
+                  old_mode->shadow.shadow_levels) )
+            {
+                /* Need to make a new monitor table for the new mode */
+                mfn_t new_mfn, old_mfn;
+
+                if ( v != current && vcpu_runnable(v) )
+                {
+                    printk(XENLOG_G_ERR
+                           "Some third party (%pv) is changing this HVM vcpu's"
+                           " (%pv) paging mode while it is running\n",
+                           current, v);
+                    /* It's not safe to do that because we can't change
+                     * the host CR3 for a running domain */
+                    domain_crash(v->domain);
+                    return;
+                }
+
+                old_mfn = pagetable_get_mfn(v->arch.hvm.monitor_table);
+                v->arch.hvm.monitor_table = pagetable_null();
+                new_mfn = sh_make_monitor_table(
+                              v, v->arch.paging.mode->shadow.shadow_levels);
+                if ( mfn_eq(new_mfn, INVALID_MFN) )
+                {
+                    sh_destroy_monitor_table(v, old_mfn,
+                                             old_mode->shadow.shadow_levels);
+                    return;
+                }
+                v->arch.hvm.monitor_table = pagetable_from_mfn(new_mfn);
+                SHADOW_PRINTK("new monitor table %"PRI_mfn "\n",
+                               mfn_x(new_mfn));
+
+                /* Don't be running on the old monitor table when we
+                 * pull it down!  Switch CR3, and warn the HVM code that
+                 * its host cr3 has changed. */
+                make_cr3(v, new_mfn);
+                if ( v == current )
+                    write_ptbase(v);
+                hvm_update_host_cr3(v);
+                sh_destroy_monitor_table(v, old_mfn,
+                                         old_mode->shadow.shadow_levels);
+            }
+        }
+
+        // XXX -- Need to deal with changes in CR4.PSE and CR4.PGE.
+        //        These are HARD: think about the case where two CPU's have
+        //        different values for CR4.PSE and CR4.PGE at the same time.
+        //        This *does* happen, at least for CR4.PGE...
+    }
+}
+static void cf_check shadow_update_paging_modes(struct vcpu *v)
+{
+    paging_lock(v->domain);
+    sh_update_paging_modes(v);
+}
+static void sh_new_mode(struct domain *d, u32 new_mode)
+/* Inform all the vcpus that the shadow mode has been changed */
+{
+    struct vcpu *v;
+    ASSERT(paging_locked_by_me(d));
+    ASSERT(d != current->domain);
+    if ( paging_mode_sh_forced(d) )
+        new_mode |= PG_SH_forced | PG_SH_enable;
+    d->arch.paging.mode = new_mode;
+    for_each_vcpu(d, v)
+        sh_update_paging_modes(v);
+}
+
+/* File: arch/x86/mm/shadow/guest_2.c, starting at line 1 */
+#define GUEST_PAGING_LEVELS 2
+
+/* File: arch/x86/mm/shadow/guest_3.c, starting at line 1 */
+#define GUEST_PAGING_LEVELS 3
+
+/* File: arch/x86/mm/shadow/guest_4.c, starting at line 1 */
+#define GUEST_PAGING_LEVELS 4
+
+/* File: arch/x86/mm/shadow/hvm.c, starting at line 996 */
+int shadow_track_dirty_vram(struct domain *d,
+                            unsigned long begin_pfn,
+                            unsigned int nr_frames,
+                            XEN_GUEST_HANDLE(void) guest_dirty_bitmap)
+{
+    int rc = 0;
+    unsigned long end_pfn = begin_pfn + nr_frames;
+    unsigned int dirty_size = DIV_ROUND_UP(nr_frames, BITS_PER_BYTE);
+    int flush_tlb = 0;
+    unsigned long i;
+    p2m_type_t t;
+    struct sh_dirty_vram *dirty_vram;
+    struct p2m_domain *p2m = p2m_get_hostp2m(d);
+    uint8_t *dirty_bitmap = NULL;
+
+    if ( end_pfn < begin_pfn || end_pfn > p2m->max_mapped_pfn + 1 )
+        return -EINVAL;
+
+    /* We perform p2m lookups, so lock the p2m upfront to avoid deadlock */
+    p2m_lock(p2m_get_hostp2m(d));
+    paging_lock(d);
+
+    dirty_vram = d->arch.hvm.dirty_vram;
+
+    if ( dirty_vram && (!nr_frames ||
+             ( begin_pfn != dirty_vram->begin_pfn
+            || end_pfn   != dirty_vram->end_pfn )) )
+    {
+        /* Different tracking, tear the previous down. */
+        gdprintk(XENLOG_INFO, "stopping tracking VRAM %lx - %lx\n", dirty_vram->begin_pfn, dirty_vram->end_pfn);
+        xfree(dirty_vram->sl1ma);
+        xfree(dirty_vram->dirty_bitmap);
+        xfree(dirty_vram);
+        dirty_vram = d->arch.hvm.dirty_vram = NULL;
+    }
+
+    if ( !nr_frames )
+        goto out;
+
+    dirty_bitmap = vzalloc(dirty_size);
+    if ( dirty_bitmap == NULL )
+    {
+        rc = -ENOMEM;
+        goto out;
+    }
+    /*
+     * This should happen seldomly (Video mode change),
+     * no need to be careful.
+     */
+    if ( !dirty_vram )
+    {
+        /*
+         * Throw away all the shadows rather than walking through them
+         * up to nr times getting rid of mappings of each pfn.
+         */
+        shadow_blow_tables(d);
+
+        gdprintk(XENLOG_INFO, "tracking VRAM %lx - %lx\n", begin_pfn, end_pfn);
+
+        rc = -ENOMEM;
+        if ( (dirty_vram = xmalloc(struct sh_dirty_vram)) == NULL )
+            goto out;
+        dirty_vram->begin_pfn = begin_pfn;
+        dirty_vram->end_pfn = end_pfn;
+        d->arch.hvm.dirty_vram = dirty_vram;
+
+        if ( (dirty_vram->sl1ma = xmalloc_array(paddr_t, nr_frames)) == NULL )
+            goto out_dirty_vram;
+        memset(dirty_vram->sl1ma, ~0, sizeof(paddr_t) * nr_frames);
+
+        if ( (dirty_vram->dirty_bitmap = xzalloc_array(uint8_t, dirty_size)) == NULL )
+            goto out_sl1ma;
+
+        dirty_vram->last_dirty = NOW();
+
+        /* Tell the caller that this time we could not track dirty bits. */
+        rc = -ENODATA;
+    }
+    else if ( dirty_vram->last_dirty == -1 )
+        /* still completely clean, just copy our empty bitmap */
+        memcpy(dirty_bitmap, dirty_vram->dirty_bitmap, dirty_size);
+    else
+    {
+        mfn_t map_mfn = INVALID_MFN;
+        void *map_sl1p = NULL;
+
+        /* Iterate over VRAM to track dirty bits. */
+        for ( i = 0; i < nr_frames; i++ )
+        {
+            mfn_t mfn = get_gfn_query_unlocked(d, begin_pfn + i, &t);
+            struct page_info *page;
+            int dirty = 0;
+            paddr_t sl1ma = dirty_vram->sl1ma[i];
+
+            if ( mfn_eq(mfn, INVALID_MFN) )
+                dirty = 1;
+            else
+            {
+                page = mfn_to_page(mfn);
+                switch ( page->u.inuse.type_info & PGT_count_mask )
+                {
+                case 0:
+                    /* No guest reference, nothing to track. */
+                    break;
+
+                case 1:
+                    /* One guest reference. */
+                    if ( sl1ma == INVALID_PADDR )
+                    {
+                        /* We don't know which sl1e points to this, too bad. */
+                        dirty = 1;
+                        /*
+                         * TODO: Heuristics for finding the single mapping of
+                         * this gmfn
+                         */
+                        flush_tlb |= sh_remove_all_mappings(d, mfn,
+                                                            _gfn(begin_pfn + i));
+                    }
+                    else
+                    {
+                        /*
+                         * Hopefully the most common case: only one mapping,
+                         * whose dirty bit we can use.
+                         */
+                        l1_pgentry_t *sl1e;
+                        mfn_t sl1mfn = maddr_to_mfn(sl1ma);
+
+                        if ( !mfn_eq(sl1mfn, map_mfn) )
+                        {
+                            if ( map_sl1p )
+                                unmap_domain_page(map_sl1p);
+                            map_sl1p = map_domain_page(sl1mfn);
+                            map_mfn = sl1mfn;
+                        }
+                        sl1e = map_sl1p + (sl1ma & ~PAGE_MASK);
+
+                        if ( l1e_get_flags(*sl1e) & _PAGE_DIRTY )
+                        {
+                            dirty = 1;
+                            /*
+                             * Note: this is atomic, so we may clear a
+                             * _PAGE_ACCESSED set by another processor.
+                             */
+                            l1e_remove_flags(*sl1e, _PAGE_DIRTY);
+                            flush_tlb = 1;
+                        }
+                    }
+                    break;
+
+                default:
+                    /* More than one guest reference,
+                     * we don't afford tracking that. */
+                    dirty = 1;
+                    break;
+                }
+            }
+
+            if ( dirty )
+            {
+                dirty_vram->dirty_bitmap[i / 8] |= 1 << (i % 8);
+                dirty_vram->last_dirty = NOW();
+            }
+        }
+
+        if ( map_sl1p )
+            unmap_domain_page(map_sl1p);
+
+        memcpy(dirty_bitmap, dirty_vram->dirty_bitmap, dirty_size);
+        memset(dirty_vram->dirty_bitmap, 0, dirty_size);
+        if ( dirty_vram->last_dirty + SECONDS(2) < NOW() )
+        {
+            /*
+             * Was clean for more than two seconds, try to disable guest
+             * write access.
+             */
+            for ( i = begin_pfn; i < end_pfn; i++ )
+            {
+                mfn_t mfn = get_gfn_query_unlocked(d, i, &t);
+                if ( !mfn_eq(mfn, INVALID_MFN) )
+                    flush_tlb |= sh_remove_write_access(d, mfn, 1, 0);
+            }
+            dirty_vram->last_dirty = -1;
+        }
+    }
+    if ( flush_tlb )
+        guest_flush_tlb_mask(d, d->dirty_cpumask);
+    goto out;
+
+ out_sl1ma:
+    xfree(dirty_vram->sl1ma);
+ out_dirty_vram:
+    xfree(dirty_vram);
+    dirty_vram = d->arch.hvm.dirty_vram = NULL;
+
+ out:
+    paging_unlock(d);
+    if ( rc == 0 && dirty_bitmap != NULL &&
+         copy_to_guest(guest_dirty_bitmap, dirty_bitmap, dirty_size) )
+    {
+        paging_lock(d);
+        for ( i = 0; i < dirty_size; i++ )
+            dirty_vram->dirty_bitmap[i] |= dirty_bitmap[i];
+        paging_unlock(d);
+        rc = -EFAULT;
+    }
+    vfree(dirty_bitmap);
+    p2m_unlock(p2m_get_hostp2m(d));
+    return rc;
+}
+
+/* File: arch/x86/mm/shadow/multi.c, starting at line 266 */
+static inline uint32_t
+gw_remove_write_accesses(struct vcpu *v, unsigned long va, walk_t *gw)
+{
+    struct domain *d = v->domain;
+    uint32_t rc = 0;
+
+#if GUEST_PAGING_LEVELS >= 3 /* PAE or 64... */
+#if GUEST_PAGING_LEVELS >= 4 /* 64-bit only... */
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+    if ( mfn_is_out_of_sync(gw->l3mfn) )
+    {
+        sh_resync(d, gw->l3mfn);
+        rc = GW_RMWR_REWALK;
+    }
+    else
+#endif /* OOS */
+     if ( sh_remove_write_access(d, gw->l3mfn, 3, va) )
+         rc = GW_RMWR_FLUSHTLB;
+#endif /* GUEST_PAGING_LEVELS >= 4 */
+
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+    if ( mfn_is_out_of_sync(gw->l2mfn) )
+    {
+        sh_resync(d, gw->l2mfn);
+        rc |= GW_RMWR_REWALK;
+    }
+    else
+#endif /* OOS */
+    if ( sh_remove_write_access(d, gw->l2mfn, 2, va) )
+        rc |= GW_RMWR_FLUSHTLB;
+#endif /* GUEST_PAGING_LEVELS >= 3 */
+
+    if ( !(guest_can_use_l2_superpages(v) &&
+           (guest_l2e_get_flags(gw->l2e) & _PAGE_PSE))
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+         && !mfn_is_out_of_sync(gw->l1mfn)
+#endif /* OOS */
+         && sh_remove_write_access(d, gw->l1mfn, 1, va) )
+        rc |= GW_RMWR_FLUSHTLB;
+
+    return rc;
+}
+static pagetable_t cf_check sh_update_cr3(struct vcpu *v, bool noflush)
+/* Updates vcpu->arch.cr3 after the guest has changed CR3.
+ * Paravirtual guests should set v->arch.guest_table (and guest_table_user,
+ * if appropriate).
+ * HVM guests should also make sure hvm_get_guest_cntl_reg(v, 3) works;
+ * this function will call hvm_update_guest_cr(v, 3) to tell them where the
+ * shadow tables are.
+ */
+{
+    struct domain *d = v->domain;
+    mfn_t gmfn;
+    pagetable_t old_entry = pagetable_null();
+#if GUEST_PAGING_LEVELS == 3
+    const guest_l3e_t *gl3e;
+    unsigned int i, guest_idx;
+#endif
+
+    /* Don't do anything on an uninitialised vcpu */
+    if ( !is_hvm_domain(d) && !v->is_initialised )
+    {
+        ASSERT(v->arch.cr3 == 0);
+        return old_entry;
+    }
+
+    /*
+     * This is used externally (with the paging lock not taken) and internally
+     * by the shadow code (with the lock already taken).
+     */
+    paging_lock_recursive(v->domain);
+
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+    /* Need to resync all the shadow entries on a TLB flush.  Resync
+     * current vcpus OOS pages before switching to the new shadow
+     * tables so that the VA hint is still valid.  */
+    shadow_resync_current_vcpu(v);
+#endif
+
+    ASSERT(paging_locked_by_me(v->domain));
+    ASSERT(v->arch.paging.mode);
+
+    ////
+    //// vcpu->arch.guest_table is already set
+    ////
+
+#ifndef NDEBUG
+    /* Double-check that the HVM code has sent us a sane guest_table */
+    if ( is_hvm_domain(d) )
+    {
+        ASSERT(shadow_mode_external(d));
+        if ( hvm_paging_enabled(v) )
+            ASSERT(pagetable_get_pfn(v->arch.guest_table));
+        else
+            ASSERT(v->arch.guest_table.pfn
+                   == d->arch.paging.shadow.unpaged_pagetable.pfn);
+    }
+#endif
+
+    SHADOW_PRINTK("%pv guest_table=%"PRI_mfn"\n",
+                  v, (unsigned long)pagetable_get_pfn(v->arch.guest_table));
+
+#if GUEST_PAGING_LEVELS == 4
+    if ( !(v->arch.flags & TF_kernel_mode) )
+        gmfn = pagetable_get_mfn(v->arch.guest_table_user);
+    else
+#endif
+        gmfn = pagetable_get_mfn(v->arch.guest_table);
+
+#if GUEST_PAGING_LEVELS == 3
+    /*
+     * On PAE guests we don't use a mapping of the guest's own top-level
+     * table.  We cache the current state of that table and shadow that,
+     * until the next CR3 write makes us refresh our cache.
+     */
+    ASSERT(shadow_mode_external(d));
+
+    /*
+     * Find where in the page the l3 table is, but ignore the low 2 bits of
+     * guest_idx -- they are really just cache control.
+     */
+    guest_idx = guest_index((void *)v->arch.hvm.guest_cr[3]) & ~3;
+
+    gl3e = ((guest_l3e_t *)map_domain_page(gmfn)) + guest_idx;
+    for ( i = 0; i < 4 ; i++ )
+        v->arch.paging.shadow.gl3e[i] = gl3e[i];
+    unmap_domain_page(gl3e);
+#endif
+
+
+    ////
+    //// vcpu->arch.paging.shadow.shadow_table[]
+    ////
+
+    /* We revoke write access to the new guest toplevel page(s) before we
+     * replace the old shadow pagetable(s), so that we can safely use the
+     * (old) shadow linear maps in the writeable mapping heuristics. */
+#if GUEST_PAGING_LEVELS == 4
+    if ( sh_remove_write_access(d, gmfn, 4, 0) != 0 )
+        guest_flush_tlb_mask(d, d->dirty_cpumask);
+    old_entry = sh_set_toplevel_shadow(v, 0, gmfn, SH_type_l4_shadow,
+                                       sh_make_shadow);
+    if ( unlikely(pagetable_is_null(v->arch.paging.shadow.shadow_table[0])) )
+    {
+        ASSERT(d->is_dying || d->is_shutting_down);
+        return old_entry;
+    }
+    if ( !shadow_mode_external(d) && !is_pv_32bit_domain(d) )
+    {
+        mfn_t smfn = pagetable_get_mfn(v->arch.paging.shadow.shadow_table[0]);
+
+        if ( !(v->arch.flags & TF_kernel_mode) && VM_ASSIST(d, m2p_strict) )
+            zap_ro_mpt(smfn);
+        else if ( (v->arch.flags & TF_kernel_mode) &&
+                  !VM_ASSIST(d, m2p_strict) )
+            fill_ro_mpt(smfn);
+    }
+#elif GUEST_PAGING_LEVELS == 3
+    /* PAE guests have four shadow_table entries, based on the
+     * current values of the guest's four l3es. */
+    {
+        int flush = 0;
+        gfn_t gl2gfn;
+        mfn_t gl2mfn;
+        p2m_type_t p2mt;
+
+        gl3e = v->arch.paging.shadow.gl3e;
+
+        /* First, make all four entries read-only. */
+        for ( i = 0; i < 4; i++ )
+        {
+            if ( guest_l3e_get_flags(gl3e[i]) & _PAGE_PRESENT )
+            {
+                gl2gfn = guest_l3e_get_gfn(gl3e[i]);
+                gl2mfn = get_gfn_query_unlocked(d, gfn_x(gl2gfn), &p2mt);
+                if ( p2m_is_ram(p2mt) )
+                    flush |= sh_remove_write_access(d, gl2mfn, 2, 0);
+            }
+        }
+        if ( flush )
+            guest_flush_tlb_mask(d, d->dirty_cpumask);
+        /* Now install the new shadows. */
+        for ( i = 0; i < 4; i++ )
+        {
+            if ( guest_l3e_get_flags(gl3e[i]) & _PAGE_PRESENT )
+            {
+                gl2gfn = guest_l3e_get_gfn(gl3e[i]);
+                gl2mfn = get_gfn_query_unlocked(d, gfn_x(gl2gfn), &p2mt);
+                if ( p2m_is_ram(p2mt) )
+                    old_entry = sh_set_toplevel_shadow(v, i, gl2mfn,
+                                                       SH_type_l2_shadow,
+                                                       sh_make_shadow);
+                else
+                    old_entry = sh_set_toplevel_shadow(v, i, INVALID_MFN, 0,
+                                                       sh_make_shadow);
+            }
+            else
+                old_entry = sh_set_toplevel_shadow(v, i, INVALID_MFN, 0,
+                                                   sh_make_shadow);
+
+            ASSERT(pagetable_is_null(old_entry));
+        }
+    }
+#elif GUEST_PAGING_LEVELS == 2
+    if ( sh_remove_write_access(d, gmfn, 2, 0) != 0 )
+        guest_flush_tlb_mask(d, d->dirty_cpumask);
+    old_entry = sh_set_toplevel_shadow(v, 0, gmfn, SH_type_l2_shadow,
+                                       sh_make_shadow);
+    ASSERT(pagetable_is_null(old_entry));
+    if ( unlikely(pagetable_is_null(v->arch.paging.shadow.shadow_table[0])) )
+    {
+        ASSERT(d->is_dying || d->is_shutting_down);
+        return old_entry;
+    }
+#else
+#error This should never happen
+#endif
+
+    ///
+    /// v->arch.paging.shadow.l3table
+    ///
+#if SHADOW_PAGING_LEVELS == 3
+        {
+            mfn_t smfn = pagetable_get_mfn(v->arch.paging.shadow.shadow_table[0]);
+            unsigned int i;
+
+            for_each_shadow_table(v, i)
+            {
+#if GUEST_PAGING_LEVELS == 2
+                /* 2-on-3: make a PAE l3 that points at the four-page l2 */
+                if ( i != 0 )
+                    smfn = sh_next_page(smfn);
+#else
+                /* 3-on-3: make a PAE l3 that points at the four l2 pages */
+                smfn = pagetable_get_mfn(v->arch.paging.shadow.shadow_table[i]);
+#endif
+                v->arch.paging.shadow.l3table[i] =
+                    (mfn_x(smfn) == 0)
+                    ? shadow_l3e_empty()
+                    : shadow_l3e_from_mfn(smfn, _PAGE_PRESENT);
+            }
+        }
+#endif /* SHADOW_PAGING_LEVELS == 3 */
+
+    ///
+    /// v->arch.cr3
+    ///
+    if ( shadow_mode_external(d) )
+    {
+        make_cr3(v, pagetable_get_mfn(v->arch.hvm.monitor_table));
+    }
+#if SHADOW_PAGING_LEVELS == 4
+    else // not shadow_mode_external...
+    {
+        /* We don't support PV except guest == shadow == config levels */
+        BUILD_BUG_ON(GUEST_PAGING_LEVELS != SHADOW_PAGING_LEVELS);
+        /* Just use the shadow top-level directly */
+        make_cr3(v, pagetable_get_mfn(v->arch.paging.shadow.shadow_table[0]));
+    }
+#endif
+
+    ///
+    /// v->arch.hvm.hw_cr[3]
+    ///
+    if ( shadow_mode_external(d) )
+    {
+        ASSERT(is_hvm_domain(d));
+#if SHADOW_PAGING_LEVELS == 3
+        /* 2-on-3 or 3-on-3: Use the PAE shadow l3 table we just fabricated */
+        v->arch.hvm.hw_cr[3] = virt_to_maddr(&v->arch.paging.shadow.l3table);
+#else
+        /* 4-on-4: Just use the shadow top-level directly */
+        v->arch.hvm.hw_cr[3] =
+            pagetable_get_paddr(v->arch.paging.shadow.shadow_table[0]);
+#endif
+        hvm_update_guest_cr3(v, noflush);
+    }
+
+    /* Fix up the linear pagetable mappings */
+    sh_update_linear_entries(v);
+
+#if (SHADOW_OPTIMIZATIONS & SHOPT_VIRTUAL_TLB)
+    /* No longer safe to use cached gva->gfn translations */
+    vtlb_flush(v);
+#endif
+
+#if SHADOW_OPTIMIZATIONS & SHOPT_FAST_EMULATION
+    v->arch.paging.last_write_emul_ok = 0;
+#endif
+
+#if (SHADOW_OPTIMIZATIONS & SHOPT_OUT_OF_SYNC)
+    /* Need to resync all the shadow entries on a TLB flush. We only
+     * update the shadows, leaving the pages out of sync. Also, we try
+     * to skip synchronization of shadows not mapped in the new
+     * tables. */
+    shadow_sync_other_vcpus(v);
+#endif
+
+    paging_unlock(v->domain);
+
+    return old_entry;
+}
+static int cf_check sh_guess_wrmap(
+    struct vcpu *v, unsigned long vaddr, mfn_t gmfn)
+/* Look up this vaddr in the current shadow and see if it's a writeable
+ * mapping of this gmfn.  If so, remove it.  Returns 1 if it worked. */
+{
+    struct domain *d = v->domain;
+    shadow_l1e_t sl1e, *sl1p;
+    shadow_l2e_t *sl2p;
+    shadow_l3e_t *sl3p;
+#if SHADOW_PAGING_LEVELS >= 4
+    shadow_l4e_t *sl4p;
+#endif
+    mfn_t sl1mfn;
+    int r;
+
+    /* Carefully look in the shadow linear map for the l1e we expect */
+#if SHADOW_PAGING_LEVELS >= 4
+    /*
+     * Non-external guests (i.e. PV) have a SHADOW_LINEAR mapping from the
+     * moment their shadows are created.  External guests (i.e. HVM) may not,
+     * but always have a regular linear mapping, which we can use to observe
+     * whether a SHADOW_LINEAR mapping is present.
+     */
+    if ( paging_mode_external(d) )
+    {
+        sl4p =  __linear_l4_table + l4_linear_offset(SH_LINEAR_PT_VIRT_START);
+        if ( !(shadow_l4e_get_flags(*sl4p) & _PAGE_PRESENT) )
+            return 0;
+    }
+    sl4p = sh_linear_l4_table(v) + shadow_l4_linear_offset(vaddr);
+    if ( !(shadow_l4e_get_flags(*sl4p) & _PAGE_PRESENT) )
+        return 0;
+    sl3p = sh_linear_l3_table(v) + shadow_l3_linear_offset(vaddr);
+    if ( !(shadow_l3e_get_flags(*sl3p) & _PAGE_PRESENT) )
+        return 0;
+#else /* SHADOW_PAGING_LEVELS == 3 */
+    sl3p = ((shadow_l3e_t *) v->arch.paging.shadow.l3table)
+        + shadow_l3_linear_offset(vaddr);
+    if ( !(shadow_l3e_get_flags(*sl3p) & _PAGE_PRESENT) )
+        return 0;
+#endif
+    sl2p = sh_linear_l2_table(v) + shadow_l2_linear_offset(vaddr);
+    if ( !(shadow_l2e_get_flags(*sl2p) & _PAGE_PRESENT) )
+        return 0;
+    sl1p = sh_linear_l1_table(v) + shadow_l1_linear_offset(vaddr);
+    sl1e = *sl1p;
+    if ( ((shadow_l1e_get_flags(sl1e) & (_PAGE_PRESENT|_PAGE_RW))
+          != (_PAGE_PRESENT|_PAGE_RW))
+         || !mfn_eq(shadow_l1e_get_mfn(sl1e), gmfn) )
+        return 0;
+
+    /* Found it!  Need to remove its write permissions. */
+    sl1mfn = shadow_l2e_get_mfn(*sl2p);
+    sl1e = shadow_l1e_remove_flags(sl1e, _PAGE_RW);
+    r = shadow_set_l1e(d, sl1p, sl1e, p2m_ram_rw, sl1mfn);
+    if ( r & SHADOW_SET_ERROR ) {
+        /* Can only currently happen if we found a grant-mapped
+         * page.  Just make the guess fail. */
+        return 0;
+    }
+    TRACE_SHADOW_PATH_FLAG(TRCE_SFLAG_WRMAP_GUESS_FOUND);
+    return 1;
+}
+const struct paging_mode sh_paging_mode = {
+    .page_fault                    = sh_page_fault,
+    .invlpg                        = sh_invlpg,
+#ifdef CONFIG_HVM
+    .gva_to_gfn                    = sh_gva_to_gfn,
+#endif
+    .update_cr3                    = sh_update_cr3,
+    .guest_levels                  = GUEST_PAGING_LEVELS,
+#ifdef CONFIG_HVM
+#if SHADOW_OPTIMIZATIONS & SHOPT_WRITABLE_HEURISTIC
+    .shadow.guess_wrmap            = sh_guess_wrmap,
+#endif
+    .shadow.pagetable_dying        = sh_pagetable_dying,
+    .shadow.trace_emul_write_val   = trace_emulate_write_val,
+#endif /* CONFIG_HVM */
+    .shadow.shadow_levels          = SHADOW_PAGING_LEVELS,
+};
+
+/* File: arch/x86/mm/shadow/private.h, starting at line 47 */
+#define SHOPT_WRITABLE_HEURISTIC  0x01  /* Guess at RW PTEs via linear maps */
+#define SHADOW_OPTIMIZATIONS     0x1ff
+#define SHADOW_INTERNAL_NAME_(name, kind, value)        \
+    name ## __ ## kind ## _ ## value
+#define SHADOW_INTERNAL_NAME(name, guest_levels)        \
+    SHADOW_INTERNAL_NAME_(name, guest, guest_levels)
+
+/* File: arch/x86/mm/shadow/types.h, starting at line 16 */
+#define SHADOW_PAGING_LEVELS GUEST_PAGING_LEVELS
+#define SHADOW_PAGING_LEVELS 3
+#define INTERNAL_NAME(name) SHADOW_INTERNAL_NAME(name, GUEST_PAGING_LEVELS)
+#define sh_page_fault              INTERNAL_NAME(sh_page_fault)
+#define sh_invlpg                  INTERNAL_NAME(sh_invlpg)
+#define sh_gva_to_gfn              INTERNAL_NAME(sh_gva_to_gfn)
+#define sh_update_cr3              INTERNAL_NAME(sh_update_cr3)
+#define sh_paging_mode             INTERNAL_NAME(sh_paging_mode)
+#define sh_guess_wrmap             INTERNAL_NAME(sh_guess_wrmap)
+
+/* File: arch/x86/mpparse.c, starting at line 36 */
+bool __initdata smp_found_config;
+
+/* File: arch/x86/nmi.c, starting at line 37 */
+unsigned int nmi_watchdog = NMI_NONE;
+bool __initdata opt_watchdog;
+
+/* File: arch/x86/percpu.c, starting at line 7 */
+unsigned long __per_cpu_offset[NR_CPUS];
+
+/* File: arch/x86/setup.c, starting at line 63 */
+static bool __initdata opt_nosmp;
+static unsigned int __initdata max_cpus;
+static bool __initdata opt_invpcid = true;
+bool __read_mostly use_invpcid;
+unsigned long __read_mostly cr4_pv32_mask;
+static int8_t __initdata opt_xen_shstk = -IS_ENABLED(CONFIG_XEN_SHSTK);
+unsigned long __read_mostly xen_phys_start;
+struct cpuinfo_x86 __read_mostly boot_cpu_data = { 0, 0, 0, 0, -1 };
+unsigned long __read_mostly mmu_cr4_features = XEN_MINIMAL_CR4;
+static s8 __initdata opt_smep = -1;
+static s8 __initdata opt_smap = -1;
+static const module_t *__initdata initial_images;
+static unsigned int __initdata nr_initial_images;
+static void __init init_idle_domain(void)
+{
+    scheduler_init();
+    set_current(idle_vcpu[0]);
+}
+static struct e820map __initdata boot_e820;
+void __init noreturn __start_xen(unsigned long mbi_p)
+{
+    const char *memmap_type = NULL;
+    void *bsp_stack;
+    struct cpu_info *info = get_cpu_info(), *bsp_info;
+    multiboot_info_t *mbi;
+    module_t *mod;
+    int i, j, e820_warn = 0, bytes = 0;
+    bool acpi_boot_table_init_done = false, relocated = false;
+    int ret;
+    struct ns16550_defaults ns16550 = {
+        .data_bits = 8,
+        .parity    = 'n',
+        .stop_bits = 1
+    };
+    const char *hypervisor_name;
+    init_shadow_spec_ctrl_state();
+    percpu_init_areas();
+    init_idt_traps();
+    load_system_tables();
+    smp_prepare_boot_cpu();
+    sort_exception_tables();
+    setup_virtual_regions(__start___ex_table, __stop___ex_table);
+    rdmsrl(MSR_EFER, this_cpu(efer));
+    asm volatile ( "mov %%cr4,%0" : "=r" (info->cr4) );
+    enable_nmis();
+    if ( pvh_boot )
+    {
+        ASSERT(mbi_p == 0);
+        pvh_init(&mbi, &mod);
+    }
+    else
+    {
+        mbi = __va(mbi_p);
+        mod = __va(mbi->mods_addr);
+    }
+    loader = (mbi->flags & MBI_LOADERNAME)
+        ? (char *)__va(mbi->boot_loader_name) : "unknown";
+    cmdline = cmdline_cook((mbi->flags & MBI_CMDLINE) ?
+                           __va(mbi->cmdline) : NULL,
+                           loader);
+    if ( (kextra = strstr(cmdline, " -- ")) != NULL )
+    {
+        /*
+         * Options after ' -- ' separator belong to dom0.
+         *  1. Orphan dom0's options from Xen's command line.
+         *  2. Skip all but final leading space from dom0's options.
+         */
+        *kextra = '\0';
+        kextra += 3;
+        while ( kextra[1] == ' ' ) kextra++;
+    }
+    cmdline_parse(cmdline);
+    kexec_early_calculations();
+    hypervisor_name = hypervisor_probe();
+    parse_video_info();
+    ns16550.io_base = 0x3f8;
+    ns16550.irq     = 4;
+    ns16550_init(0, &ns16550);
+    ns16550.io_base = 0x2f8;
+    ns16550.irq     = 3;
+    ns16550_init(1, &ns16550);
+    ehci_dbgp_init();
+    xhci_dbc_uart_init();
+    console_init_preirq();
+    if ( pvh_boot )
+        pvh_print_info();
+    printk("Bootloader: %s\n", loader);
+    printk("Command line: %s\n", cmdline);
+    printk("Xen image load base address: %#lx\n", xen_phys_start);
+    if ( hypervisor_name )
+        printk("Running on %s\n", hypervisor_name);
+    printk("Video information:\n");
+    switch ( vga_console_info.video_type )
+    {
+    case XEN_VGATYPE_TEXT_MODE_3:
+        printk(" VGA is text mode %dx%d, font 8x%d\n",
+               vga_console_info.u.text_mode_3.columns,
+               vga_console_info.u.text_mode_3.rows,
+               vga_console_info.u.text_mode_3.font_height);
+        break;
+    case XEN_VGATYPE_VESA_LFB:
+    case XEN_VGATYPE_EFI_LFB:
+        printk(" VGA is graphics mode %dx%d, %d bpp\n",
+               vga_console_info.u.vesa_lfb.width,
+               vga_console_info.u.vesa_lfb.height,
+               vga_console_info.u.vesa_lfb.bits_per_pixel);
+        break;
+    default:
+        printk(" No VGA detected\n");
+        break;
+    }
+    if ( bootsym(boot_edid_caps) != 0x1313 )
+    {
+        u16 caps = bootsym(boot_edid_caps);
+        printk(" VBE/DDC methods:%s%s%s; ",
+               (caps & 1) ? " V1" : "",
+               (caps & 2) ? " V2" : "",
+               !(caps & 3) ? " none" : "");
+        printk("EDID transfer time: %d seconds\n", caps >> 8);
+        if ( *(u32 *)bootsym(boot_edid_info) == 0x13131313 )
+        {
+            printk(" EDID info not retrieved because ");
+            if ( !(caps & 3) )
+                printk("no DDC retrieval method detected\n");
+            else if ( (caps >> 8) > 5 )
+                printk("takes longer than 5 seconds\n");
+            else
+                printk("of reasons unknown\n");
+        }
+    }
+    printk("Disc information:\n");
+    printk(" Found %d MBR signatures\n",
+           bootsym(boot_mbr_signature_nr));
+    printk(" Found %d EDD information structures\n",
+           bootsym(boot_edd_info_nr));
+    if ( !(mbi->flags & MBI_MODULES) || (mbi->mods_count == 0) )
+        panic("dom0 kernel not specified. Check bootloader configuration\n");
+    if ( mbi->mods_count > sizeof(module_map) * 8 )
+    {
+        mbi->mods_count = sizeof(module_map) * 8;
+        printk("Excessive multiboot modules - using the first %u only\n",
+               mbi->mods_count);
+    }
+    bitmap_fill(module_map, mbi->mods_count);
+    __clear_bit(0, module_map); /* Dom0 kernel is always first */
+    if ( pvh_boot )
+    {
+        /* pvh_init() already filled in e820_raw */
+        memmap_type = "PVH-e820";
+    }
+    else if ( efi_enabled(EFI_LOADER) )
+    {
+        set_pdx_range(xen_phys_start >> PAGE_SHIFT,
+                      (xen_phys_start + BOOTSTRAP_MAP_BASE) >> PAGE_SHIFT);
+
+        /* Clean up boot loader identity mappings. */
+        destroy_xen_mappings(xen_phys_start,
+                             xen_phys_start + BOOTSTRAP_MAP_BASE);
+
+        /* Make boot page tables match non-EFI boot. */
+        l3_bootmap[l3_table_offset(BOOTSTRAP_MAP_BASE)] =
+            l3e_from_paddr(__pa(l2_bootmap), __PAGE_HYPERVISOR);
+
+        memmap_type = loader;
+    }
+    else if ( efi_enabled(EFI_BOOT) )
+        memmap_type = "EFI";
+    else if ( (e820_raw.nr_map = 
+                   copy_bios_e820(e820_raw.map,
+                                  ARRAY_SIZE(e820_raw.map))) != 0 )
+    {
+        memmap_type = "Xen-e820";
+    }
+    else if ( mbi->flags & MBI_MEMMAP )
+    {
+        memmap_type = "Multiboot-e820";
+        while ( bytes < mbi->mmap_length &&
+                e820_raw.nr_map < ARRAY_SIZE(e820_raw.map) )
+        {
+            memory_map_t *map = __va(mbi->mmap_addr + bytes);
+
+            /*
+             * This is a gross workaround for a BIOS bug. Some bootloaders do
+             * not write e820 map entries into pre-zeroed memory. This is
+             * okay if the BIOS fills in all fields of the map entry, but
+             * some broken BIOSes do not bother to write the high word of
+             * the length field if the length is smaller than 4GB. We
+             * detect and fix this by flagging sections below 4GB that
+             * appear to be larger than 4GB in size.
+             */
+            if ( (map->base_addr_high == 0) && (map->length_high != 0) )
+            {
+                if ( !e820_warn )
+                {
+                    printk("WARNING: Buggy e820 map detected and fixed "
+                           "(truncated length fields).\n");
+                    e820_warn = 1;
+                }
+                map->length_high = 0;
+            }
+
+            e820_raw.map[e820_raw.nr_map].addr =
+                ((u64)map->base_addr_high << 32) | (u64)map->base_addr_low;
+            e820_raw.map[e820_raw.nr_map].size =
+                ((u64)map->length_high << 32) | (u64)map->length_low;
+            e820_raw.map[e820_raw.nr_map].type = map->type;
+            e820_raw.nr_map++;
+
+            bytes += map->size + 4;
+        }
+    }
+    else
+        panic("Bootloader provided no memory information\n");
+    early_cpu_init(true);
+    if ( !boot_cpu_has(X86_FEATURE_CET_SS) )
+        opt_xen_shstk = 0;
+    if ( opt_xen_shstk )
+    {
+        /*
+         * Some CPUs suffer from Shadow Stack Fracturing, an issue whereby a
+         * fault/VMExit/etc between setting a Supervisor Busy bit and the
+         * event delivery completing renders the operation non-restartable.
+         * On restart, event delivery will find the Busy bit already set.
+         *
+         * This is a problem on bare metal, but outside of synthetic cases or
+         * a very badly timed #MC, it's not believed to be a problem.  It is a
+         * much bigger problem under virt, because we can VMExit for a number
+         * of legitimate reasons and tickle this bug.
+         *
+         * CPUs with this addressed enumerate CET-SSS to indicate that
+         * supervisor shadow stacks are now safe to use.
+         */
+        bool cpu_has_bug_shstk_fracture =
+            boot_cpu_data.x86_vendor == X86_VENDOR_INTEL &&
+            !boot_cpu_has(X86_FEATURE_CET_SSS);
+
+        /*
+         * On bare metal, assume that Xen won't be impacted by shstk
+         * fracturing problems.  Under virt, be more conservative and disable
+         * shstk by default.
+         */
+        if ( opt_xen_shstk == -1 )
+            opt_xen_shstk =
+                cpu_has_hypervisor ? !cpu_has_bug_shstk_fracture
+                                   : true;
+
+        if ( opt_xen_shstk )
+        {
+            printk("Enabling Supervisor Shadow Stacks\n");
+
+            setup_force_cpu_cap(X86_FEATURE_XEN_SHSTK);
+        }
+    }
+    if ( opt_xen_ibt && boot_cpu_has(X86_FEATURE_CET_IBT) )
+    {
+        printk("Enabling Indirect Branch Tracking\n");
+
+        setup_force_cpu_cap(X86_FEATURE_XEN_IBT);
+
+        if ( efi_enabled(EFI_RS) )
+            printk("  - IBT disabled in UEFI Runtime Services\n");
+
+        /*
+         * Enable IBT now.  Only require the endbr64 on callees, which is
+         * entirely build-time arrangements.
+         */
+        wrmsrl(MSR_S_CET, CET_ENDBR_EN);
+    }
+    if ( cpu_has_xen_shstk || cpu_has_xen_ibt )
+    {
+        set_in_cr4(X86_CR4_CET);
+
+#ifdef CONFIG_PV32
+        if ( opt_pv32 )
+        {
+            opt_pv32 = 0;
+            printk("  - Disabling PV32 due to CET\n");
+        }
+#endif
+    }
+    max_page = raw_max_page = init_e820(memmap_type, &e820_raw);
+    if ( !efi_enabled(EFI_BOOT) && e820_raw.nr_map >= 1 )
+    {
+        /*
+         * Supplement the heuristics in l1tf_calculations() by assuming that
+         * anything referenced in the E820 may be cacheable.
+         */
+        l1tf_safe_maddr =
+            max(l1tf_safe_maddr,
+                ROUNDUP(e820_raw.map[e820_raw.nr_map - 1].addr +
+                        e820_raw.map[e820_raw.nr_map - 1].size, PAGE_SIZE));
+    }
+    memcpy(&boot_e820, &e820, sizeof(e820));
+    nr_pages = 0;
+    for ( i = 0; i < e820.nr_map; i++ )
+        if ( e820.map[i].type == E820_RAM )
+            nr_pages += e820.map[i].size >> PAGE_SHIFT;
+    set_kexec_crash_area_size((u64)nr_pages << PAGE_SHIFT);
+    kexec_reserve_area();
+    initial_images = mod;
+    nr_initial_images = mbi->mods_count;
+    for ( i = 0; !efi_enabled(EFI_LOADER) && i < mbi->mods_count; i++ )
+    {
+        if ( mod[i].mod_start & (PAGE_SIZE - 1) )
+            panic("Bootloader didn't honor module alignment request\n");
+        mod[i].mod_end -= mod[i].mod_start;
+        mod[i].mod_start >>= PAGE_SHIFT;
+        mod[i].reserved = 0;
+    }
+    early_microcode_init(module_map, mbi);
+    if ( xen_phys_start )
+    {
+        relocated = true;
+
+        /*
+         * This needs to remain in sync with xen_in_range() and the
+         * respective reserve_e820_ram() invocation below. No need to
+         * query efi_boot_mem_unused() here, though.
+         */
+        mod[mbi->mods_count].mod_start = virt_to_mfn(_stext);
+        mod[mbi->mods_count].mod_end = __2M_rwdata_end - _stext;
+    }
+    modules_headroom = bzimage_headroom(bootstrap_map(mod), mod->mod_end);
+    bootstrap_map(NULL);
+    for ( i = boot_e820.nr_map-1; i >= 0; i-- )
+    {
+        uint64_t s, e, mask = (1UL << L2_PAGETABLE_SHIFT) - 1;
+        uint64_t end, limit = ARRAY_SIZE(l2_directmap) << L2_PAGETABLE_SHIFT;
+
+        if ( boot_e820.map[i].type != E820_RAM )
+            continue;
+
+        /* Superpage-aligned chunks from PREBUILT_MAP_LIMIT. */
+        s = (boot_e820.map[i].addr + mask) & ~mask;
+        e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+        s = max_t(uint64_t, s, PREBUILT_MAP_LIMIT);
+        if ( s >= e )
+            continue;
+
+        if ( s < limit )
+        {
+            end = min(e, limit);
+            set_pdx_range(s >> PAGE_SHIFT, end >> PAGE_SHIFT);
+            map_pages_to_xen((unsigned long)__va(s), maddr_to_mfn(s),
+                             PFN_DOWN(end - s), PAGE_HYPERVISOR);
+        }
+
+        if ( e > min(HYPERVISOR_VIRT_END - DIRECTMAP_VIRT_START,
+                     1UL << (PAGE_SHIFT + 32)) )
+            e = min(HYPERVISOR_VIRT_END - DIRECTMAP_VIRT_START,
+                    1UL << (PAGE_SHIFT + 32));
+#define reloc_size ((__pa(__2M_rwdata_end) + mask) & ~mask)
+        /* Is the region suitable for relocating Xen? */
+        if ( !xen_phys_start && e <= limit )
+        {
+            /* Don't overlap with modules. */
+            end = consider_modules(s, e, reloc_size + mask,
+                                   mod, mbi->mods_count, -1);
+            end &= ~mask;
+        }
+        else
+            end = 0;
+
+        /*
+         * Is the region size greater than zero and does it begin
+         * at or above the end of current Xen image placement?
+         */
+        if ( (end > s) && (end - reloc_size + XEN_IMG_OFFSET >= __pa(_end)) )
+        {
+            /* Select relocation address. */
+            xen_phys_start = end - reloc_size;
+            e = xen_phys_start + XEN_IMG_OFFSET;
+            bootsym(trampoline_xen_phys_start) = xen_phys_start;
+
+            move_xen();
+        }
+
+        /* Is the region suitable for relocating the multiboot modules? */
+        for ( j = mbi->mods_count - 1; j >= 0; j-- )
+        {
+            unsigned long headroom = j ? 0 : modules_headroom;
+            unsigned long size = PAGE_ALIGN(headroom + mod[j].mod_end);
+
+            if ( mod[j].reserved )
+                continue;
+
+            /* Don't overlap with other modules (or Xen itself). */
+            end = consider_modules(s, e, size, mod,
+                                   mbi->mods_count + relocated, j);
+
+            if ( highmem_start && end > highmem_start )
+                continue;
+
+            if ( s < end &&
+                 (headroom ||
+                  ((end - size) >> PAGE_SHIFT) > mod[j].mod_start) )
+            {
+                move_memory(end - size + headroom,
+                            (uint64_t)mod[j].mod_start << PAGE_SHIFT,
+                            mod[j].mod_end);
+                mod[j].mod_start = (end - size) >> PAGE_SHIFT;
+                mod[j].mod_end += headroom;
+                mod[j].reserved = 1;
+            }
+        }
+
+#ifdef CONFIG_KEXEC
+        /*
+         * Looking backwards from the crash area limit, find a large
+         * enough range that does not overlap with modules.
+         */
+        while ( !kexec_crash_area.start )
+        {
+            /* Don't overlap with modules (or Xen itself). */
+            e = consider_modules(s, e, PAGE_ALIGN(kexec_crash_area.size), mod,
+                                 mbi->mods_count + relocated, -1);
+            if ( s >= e )
+                break;
+            if ( e > kexec_crash_area_limit )
+            {
+                e = kexec_crash_area_limit & PAGE_MASK;
+                continue;
+            }
+            kexec_crash_area.start = (e - kexec_crash_area.size) & PAGE_MASK;
+        }
+#endif
+    }
+    if ( modules_headroom && !mod->reserved )
+        panic("Not enough memory to relocate the dom0 kernel image\n");
+    for ( i = 0; i < mbi->mods_count; ++i )
+    {
+        uint64_t s = (uint64_t)mod[i].mod_start << PAGE_SHIFT;
+
+        reserve_e820_ram(&boot_e820, s, s + PAGE_ALIGN(mod[i].mod_end));
+    }
+    if ( !xen_phys_start )
+        panic("Not enough memory to relocate Xen\n");
+    if ( using_2M_mapping() )
+        efi_boot_mem_unused(NULL, NULL);
+    if ( efi_boot_mem_unused(&eb_start, &eb_end) )
+    {
+        reserve_e820_ram(&boot_e820, __pa(_stext), __pa(eb_start));
+        reserve_e820_ram(&boot_e820, __pa(eb_end), __pa(__2M_rwdata_end));
+    }
+    else
+        reserve_e820_ram(&boot_e820, __pa(_stext), __pa(__2M_rwdata_end));
+    kexec_reserve_area();
+    setup_max_pdx(raw_max_page);
+    if ( highmem_start )
+        xenheap_max_mfn(PFN_DOWN(highmem_start - 1));
+    for ( i = 0; i < boot_e820.nr_map; i++ )
+    {
+        uint64_t s, e, mask = PAGE_SIZE - 1;
+        uint64_t map_s, map_e;
+
+        if ( boot_e820.map[i].type != E820_RAM )
+            continue;
+
+        /* Only page alignment required now. */
+        s = (boot_e820.map[i].addr + mask) & ~mask;
+        e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+        s = max_t(uint64_t, s, 1<<20);
+        if ( s >= e )
+            continue;
+
+        if ( !acpi_boot_table_init_done &&
+             s >= (1ULL << 32) &&
+             !acpi_boot_table_init() )
+        {
+            acpi_boot_table_init_done = true;
+            srat_parse_regions(s);
+            setup_max_pdx(raw_max_page);
+        }
+
+        if ( pfn_to_pdx((e - 1) >> PAGE_SHIFT) >= max_pdx )
+        {
+            if ( pfn_to_pdx(s >> PAGE_SHIFT) >= max_pdx )
+            {
+                for ( j = i - 1; ; --j )
+                {
+                    if ( boot_e820.map[j].type == E820_RAM )
+                        break;
+                    ASSERT(j);
+                }
+                map_e = boot_e820.map[j].addr + boot_e820.map[j].size;
+                for ( j = 0; j < mbi->mods_count; ++j )
+                {
+                    uint64_t end = pfn_to_paddr(mod[j].mod_start) +
+                                   mod[j].mod_end;
+
+                    if ( map_e < end )
+                        map_e = end;
+                }
+                if ( PFN_UP(map_e) < max_page )
+                {
+                    max_page = PFN_UP(map_e);
+                    max_pdx = pfn_to_pdx(max_page - 1) + 1;
+                }
+                printk(XENLOG_WARNING "Ignoring inaccessible memory range"
+                                      " %013"PRIx64"-%013"PRIx64"\n",
+                       s, e);
+                continue;
+            }
+            map_e = e;
+            e = (pdx_to_pfn(max_pdx - 1) + 1ULL) << PAGE_SHIFT;
+            printk(XENLOG_WARNING "Ignoring inaccessible memory range"
+                                  " %013"PRIx64"-%013"PRIx64"\n",
+                   e, map_e);
+        }
+
+        set_pdx_range(s >> PAGE_SHIFT, e >> PAGE_SHIFT);
+
+        /* Need to create mappings above PREBUILT_MAP_LIMIT. */
+        map_s = max_t(uint64_t, s, PREBUILT_MAP_LIMIT);
+        map_e = min_t(uint64_t, e,
+                      ARRAY_SIZE(l2_directmap) << L2_PAGETABLE_SHIFT);
+
+        /* Pass mapped memory to allocator /before/ creating new mappings. */
+        init_boot_pages(s, min(map_s, e));
+        s = map_s;
+        if ( s < map_e )
+        {
+            mask = (1UL << L2_PAGETABLE_SHIFT) - 1;
+            map_s = (s + mask) & ~mask;
+            map_e &= ~mask;
+            init_boot_pages(map_s, map_e);
+        }
+
+        if ( map_s > map_e )
+            map_s = map_e = s;
+
+        /* Create new mappings /before/ passing memory to the allocator. */
+        if ( map_e < e )
+        {
+            uint64_t limit = __pa(HYPERVISOR_VIRT_END - 1) + 1;
+            uint64_t end = min(e, limit);
+
+            if ( map_e < end )
+            {
+                map_pages_to_xen((unsigned long)__va(map_e), maddr_to_mfn(map_e),
+                                 PFN_DOWN(end - map_e), PAGE_HYPERVISOR);
+                init_boot_pages(map_e, end);
+                map_e = end;
+            }
+        }
+        if ( map_e < e )
+        {
+            /* This range must not be passed to the boot allocator and
+             * must also not be mapped with _PAGE_GLOBAL. */
+            map_pages_to_xen((unsigned long)__va(map_e), maddr_to_mfn(map_e),
+                             PFN_DOWN(e - map_e), __PAGE_HYPERVISOR_RW);
+        }
+        if ( s < map_s )
+        {
+            map_pages_to_xen((unsigned long)__va(s), maddr_to_mfn(s),
+                             PFN_DOWN(map_s - s), PAGE_HYPERVISOR);
+            init_boot_pages(s, map_s);
+        }
+    }
+    for ( i = 0; i < mbi->mods_count; ++i )
+    {
+        set_pdx_range(mod[i].mod_start,
+                      mod[i].mod_start + PFN_UP(mod[i].mod_end));
+        map_pages_to_xen((unsigned long)mfn_to_virt(mod[i].mod_start),
+                         _mfn(mod[i].mod_start),
+                         PFN_UP(mod[i].mod_end), PAGE_HYPERVISOR);
+    }
+    if ( kexec_crash_area.size )
+    {
+        unsigned long s = PFN_DOWN(kexec_crash_area.start);
+        unsigned long e = min(s + PFN_UP(kexec_crash_area.size),
+                              PFN_UP(__pa(HYPERVISOR_VIRT_END - 1)));
+
+        if ( e > s ) 
+            map_pages_to_xen((unsigned long)__va(kexec_crash_area.start),
+                             _mfn(s), e - s, PAGE_HYPERVISOR);
+    }
+    modify_xen_mappings((unsigned long)&_start,
+                        (unsigned long)&__2M_text_end,
+                        PAGE_HYPERVISOR_RX);
+    modify_xen_mappings((unsigned long)&__ro_after_init_start,
+                        (unsigned long)&__ro_after_init_end,
+                        PAGE_HYPERVISOR_RW);
+    modify_xen_mappings((unsigned long)&__ro_after_init_end,
+                        (unsigned long)&__2M_rodata_end,
+                        PAGE_HYPERVISOR_RO);
+    modify_xen_mappings((unsigned long)&__2M_rwdata_start,
+                        (unsigned long)&__2M_rwdata_end,
+                        PAGE_HYPERVISOR_RW);
+    if ( !using_2M_mapping() )
+        /* Drop the remaining mappings in the shattered superpage. */
+        destroy_xen_mappings((unsigned long)&__2M_rwdata_end,
+                             ROUNDUP((unsigned long)&__2M_rwdata_end, MB(2)));
+    modify_xen_mappings((unsigned long)__va(__pa(_start)),
+                        (unsigned long)__va(__pa(__2M_rodata_end)),
+                        PAGE_HYPERVISOR_RO);
+    nr_pages = 0;
+    for ( i = 0; i < e820.nr_map; i++ )
+        if ( e820.map[i].type == E820_RAM )
+            nr_pages += e820.map[i].size >> PAGE_SHIFT;
+    printk("System RAM: %luMB (%lukB)\n",
+           nr_pages >> (20 - PAGE_SHIFT),
+           nr_pages << (PAGE_SHIFT - 10));
+    total_pages = nr_pages;
+    init_frametable();
+    if ( !acpi_boot_table_init_done )
+        acpi_boot_table_init();
+    acpi_numa_init();
+    numa_initmem_init(0, raw_max_page);
+    if ( max_page - 1 > virt_to_mfn(HYPERVISOR_VIRT_END - 1) )
+    {
+        unsigned long limit = virt_to_mfn(HYPERVISOR_VIRT_END - 1);
+        uint64_t mask = PAGE_SIZE - 1;
+
+        if ( !highmem_start )
+            xenheap_max_mfn(limit);
+
+        end_boot_allocator();
+
+        /* Pass the remaining memory to the allocator. */
+        for ( i = 0; i < boot_e820.nr_map; i++ )
+        {
+            uint64_t s, e;
+
+            if ( boot_e820.map[i].type != E820_RAM )
+                continue;
+            s = (boot_e820.map[i].addr + mask) & ~mask;
+            e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+            if ( PFN_DOWN(e) <= limit )
+                continue;
+            if ( PFN_DOWN(s) <= limit )
+                s = pfn_to_paddr(limit + 1);
+            init_domheap_pages(s, e);
+        }
+    }
+    else
+        end_boot_allocator();
+    system_state = SYS_STATE_boot;
+    vm_init();
+    bsp_stack = cpu_alloc_stack(0);
+    if ( !bsp_stack )
+        panic("No memory for BSP stack\n");
+    console_init_ring();
+    vesa_init();
+    tasklet_subsys_init();
+    paging_init();
+    tboot_probe();
+    open_softirq(NEW_TLBFLUSH_CLOCK_PERIOD_SOFTIRQ, new_tlbflush_clock_period);
+    if ( opt_watchdog ) 
+        nmi_watchdog = NMI_LOCAL_APIC;
+    find_smp_config();
+    dmi_scan_machine();
+    mmio_ro_ranges = rangeset_new(NULL, "r/o mmio ranges",
+                                  RANGESETF_prettyprint_hex);
+    xsm_multiboot_init(module_map, mbi);
+    setup_system_domains();
+    acpi_iommu_init();
+    generic_apic_probe();
+    acpi_boot_init();
+    if ( smp_found_config )
+        get_smp_config();
+    if ( pv_shim )
+    {
+        opt_nosmp = false;
+        max_cpus = 0;
+    }
+    if ( opt_nosmp )
+    {
+        max_cpus = 0;
+        set_nr_cpu_ids(1);
+    }
+    else
+    {
+        set_nr_cpu_ids(max_cpus);
+        if ( !max_cpus )
+            max_cpus = nr_cpu_ids;
+    }
+    if ( hypervisor_name )
+        hypervisor_setup();
+    zap_low_mappings();
+    init_apic_mappings();
+    normalise_cpu_order();
+    init_cpu_to_node();
+    x2apic_bsp_setup();
+    ret = init_irq_data();
+    if ( ret < 0 )
+        panic("Error %d setting up IRQ data\n", ret);
+    console_init_irq();
+    init_IRQ();
+    timer_init();
+    microcode_init_cache(module_map, mbi); /* Needs xmalloc() */
+    tsx_init(); /* Needs microcode.  May change HLE/RTM feature bits. */
+    identify_cpu(&boot_cpu_data);
+    set_in_cr4(X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT);
+    if ( opt_smep == -1 )
+        opt_smep = !pv_shim || !(boot_cpu_data.x86_vendor &
+                                 (X86_VENDOR_AMD | X86_VENDOR_HYGON));
+    if ( opt_smap == -1 )
+        opt_smap = !pv_shim || !(boot_cpu_data.x86_vendor &
+                                 (X86_VENDOR_AMD | X86_VENDOR_HYGON));
+    if ( !opt_smep )
+        setup_clear_cpu_cap(X86_FEATURE_SMEP);
+    if ( cpu_has_smep && opt_smep != SMEP_HVM_ONLY )
+        setup_force_cpu_cap(X86_FEATURE_XEN_SMEP);
+    if ( boot_cpu_has(X86_FEATURE_XEN_SMEP) )
+        set_in_cr4(X86_CR4_SMEP);
+    if ( !opt_smap )
+        setup_clear_cpu_cap(X86_FEATURE_SMAP);
+    if ( cpu_has_smap && opt_smap != SMAP_HVM_ONLY )
+        setup_force_cpu_cap(X86_FEATURE_XEN_SMAP);
+    if ( boot_cpu_has(X86_FEATURE_XEN_SMAP) )
+        set_in_cr4(X86_CR4_SMAP);
+    cr4_pv32_mask = mmu_cr4_features & XEN_CR4_PV32_BITS;
+    if ( boot_cpu_has(X86_FEATURE_FSGSBASE) )
+        set_in_cr4(X86_CR4_FSGSBASE);
+    if ( cpu_has_pku )
+        set_in_cr4(X86_CR4_PKE);
+    if ( opt_invpcid && cpu_has_invpcid )
+        use_invpcid = true;
+    if ( cpu_has_pks )
+        wrpkrs_and_cache(0); /* Must be before setting CR4.PKS */
+    init_speculation_mitigations();
+    init_idle_domain();
+}
+
+/* File: arch/x86/smpboot.c, starting at line 41 */
+unsigned long __read_mostly trampoline_phys;
+static int booting_cpu;
+void start_secondary(void *unused)
+{
+    struct cpu_info *info = get_cpu_info();
+    unsigned int cpu = booting_cpu;
+    set_current(idle_vcpu[cpu]);
+}
+
+/* File: arch/x86/traps.c, starting at line 92 */
+DEFINE_PER_CPU(uint64_t, efer);
+
+/* File: common/cpu.c, starting at line 9 */
+unsigned int __read_mostly nr_cpu_ids = NR_CPUS;
+
+/* File: common/domain.c, starting at line 80 */
+struct vcpu *idle_vcpu[NR_CPUS] __read_mostly;
+
+/* File: common/kernel.c, starting at line 29 */
+enum system_state system_state = SYS_STATE_early_boot;
+
+/* File: common/kexec.c, starting at line 65 */
+xen_kexec_reserve_t kexec_crash_area;
+paddr_t __initdata kexec_crash_area_limit = ~(paddr_t)0;
+
+/* File: common/page_alloc.c, starting at line 165 */
+unsigned long __read_mostly max_page;
+unsigned long __read_mostly total_pages;
+
+/* File: common/pdx.c, starting at line 27 */
+unsigned long __read_mostly max_pdx;
+
+/* File: common/sched/core.c, starting at line 80 */
+DEFINE_PER_CPU_READ_MOSTLY(struct sched_resource *, sched_res);
+DEFINE_RCU_READ_LOCK(sched_res_rculock);
+static void sched_context_switch(struct vcpu *vprev, struct vcpu *vnext,
+                                 bool reset_idle_unit, s_time_t now)
+{
+    if ( unlikely(vprev == vnext) )
+    {
+        TRACE_4D(TRC_SCHED_SWITCH_INFCONT,
+                 vnext->domain->domain_id, vnext->sched_unit->unit_id,
+                 now - vprev->runstate.state_entry_time,
+                 vprev->sched_unit->next_time);
+        sched_context_switched(vprev, vnext);
+
+        /*
+         * We are switching from a non-idle to an idle unit.
+         * A vcpu of the idle unit might have been running before due to
+         * the guest vcpu being blocked. We must adjust the unit of the idle
+         * vcpu which might have been set to the guest's one.
+         */
+        if ( reset_idle_unit )
+            vnext->sched_unit =
+                get_sched_res(smp_processor_id())->sched_unit_idle;
+
+        rcu_read_unlock(&sched_res_rculock);
+
+        trace_continue_running(vnext);
+        return continue_running(vprev);
+    }
+    stop_timer(&vprev->periodic_timer);
+    if ( vnext->sched_unit->migrated )
+        vcpu_move_irqs(vnext);
+    vcpu_periodic_timer_work(vnext);
+    rcu_read_unlock(&sched_res_rculock);
+    context_switch(vprev, vnext);
+}
+
+/* File: common/sched/private.h, starting at line 65 */
+static inline struct sched_resource *get_sched_res(unsigned int cpu)
+{
+    return rcu_dereference(per_cpu(sched_res, cpu));
+}
+
+/* File: common/trace.c, starting at line 69 */
+bool __read_mostly tb_init_done;
+
+/* File: drivers/video/vga.c, starting at line 16 */
+struct xen_vga_console_info vga_console_info;
+
+/* File: include/generated/autoconf.h, starting at line 59 */
+#define CONFIG_NR_CPUS 256
+#define CONFIG_XEN_SHSTK 1
+
+/* File: include/public/xen.h, starting at line 958 */
+#define xen_vga_console_info dom0_vga_console_info
+
+/* File: include/xen/compiler.h, starting at line 23 */
+#define inline        __inline__
+#define __section(s)      __used __attribute__((__section__(s)))
+#define __text_section(s) __attribute__((__section__(s)))
+#define __inline__ __inline__ __init
+#define __used         __attribute__((__used__))
+#define RELOC_HIDE(ptr, off)                    \
+  ({ unsigned long __ptr;                       \
+    __asm__ ("" : "=r"(__ptr) : "0"(ptr));      \
+    (typeof(ptr)) (__ptr + (off)); })
+
+/* File: include/xen/config.h, starting at line 90 */
+#define NR_CPUS CONFIG_NR_CPUS
+
+/* File: include/xen/const.h, starting at line 19 */
+#define __AC(X,Y)	(X##Y)
+#define _AC(X,Y)	__AC(X,Y)
+
+/* File: include/xen/init.h, starting at line 8 */
+#define __init            __text_section(".init.text")
+#define __initdata        __section(".init.data")
+
+/* File: include/xen/kconfig.h, starting at line 23 */
+#define __ARG_PLACEHOLDER_1 0,
+#define config_enabled(cfg) _config_enabled(cfg)
+#define _config_enabled(value) __config_enabled(__ARG_PLACEHOLDER_##value)
+#define __config_enabled(arg1_or_junk) ___config_enabled(arg1_or_junk 1, 0)
+#define ___config_enabled(__ignored, val, ...) val
+#define IS_ENABLED(option) config_enabled(option)
+
+/* File: include/xen/lib.h, starting at line 29 */
+#define ASSERT(p) do { if ( 0 && (p) ) {} } while (0)
+
+/* File: include/xen/pdx.h, starting at line 218 */
+#define maddr_to_directmapoff(x) (x)
+
+/* File: include/xen/percpu.h, starting at line 9 */
+#define __DEFINE_PER_CPU(attr, type, name) \
+    attr __typeof__(type) per_cpu_ ## name
+#define DEFINE_PER_CPU(type, name) \
+    __DEFINE_PER_CPU(__section(".bss.percpu"), type, _ ## name)
+#define DEFINE_PER_CPU_READ_MOSTLY(type, name) \
+    __DEFINE_PER_CPU(__section(".bss.percpu.read_mostly"), type, _ ## name)
+
+/* File: include/xen/rcupdate.h, starting at line 90 */
+#define DEFINE_RCU_READ_LOCK(x) rcu_read_lock_t x
+#define rcu_dereference(p)     (p)
+
+/* File: include/xen/sched.h, starting at line 173 */
+struct vcpu
+    struct domain   *domain;
+    struct vcpu     *next_in_list;
+    struct timer     periodic_timer;
+    struct sched_unit *sched_unit;
+    struct vcpu_runstate_info runstate;
+    bool             is_initialised;
+    unsigned int     dirty_cpu;
+    struct arch_vcpu arch;
+};
+
+/* File: include/xen/stdbool.h, starting at line 4 */
+#define bool _Bool
+#define true 1
+

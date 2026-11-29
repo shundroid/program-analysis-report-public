@@ -1,0 +1,452 @@
+/* File: qemu-build/block/module_block.h, starting at line 12 */
+static const struct {
+    const char *format_name;
+    const char *protocol_name;
+    const char *library_name;
+} block_driver_modules[] = {
+};
+
+/* File: qemu-build/qapi/qapi-types-block-core.c, starting at line 1024 */
+const QEnumLookup BlockdevDriver_lookup = {
+    .array = (const char *const[]) {
+        [BLOCKDEV_DRIVER_BLKDEBUG] = "blkdebug",
+        [BLOCKDEV_DRIVER_BLKLOGWRITES] = "blklogwrites",
+        [BLOCKDEV_DRIVER_BLKREPLAY] = "blkreplay",
+        [BLOCKDEV_DRIVER_BLKVERIFY] = "blkverify",
+        [BLOCKDEV_DRIVER_BOCHS] = "bochs",
+        [BLOCKDEV_DRIVER_CLOOP] = "cloop",
+        [BLOCKDEV_DRIVER_COMPRESS] = "compress",
+        [BLOCKDEV_DRIVER_COPY_BEFORE_WRITE] = "copy-before-write",
+        [BLOCKDEV_DRIVER_COPY_ON_READ] = "copy-on-read",
+        [BLOCKDEV_DRIVER_DMG] = "dmg",
+        [BLOCKDEV_DRIVER_FILE] = "file",
+        [BLOCKDEV_DRIVER_SNAPSHOT_ACCESS] = "snapshot-access",
+        [BLOCKDEV_DRIVER_FTP] = "ftp",
+        [BLOCKDEV_DRIVER_FTPS] = "ftps",
+        [BLOCKDEV_DRIVER_GLUSTER] = "gluster",
+#if defined(HAVE_HOST_BLOCK_DEVICE)
+        [BLOCKDEV_DRIVER_HOST_CDROM] = "host_cdrom",
+#endif /* defined(HAVE_HOST_BLOCK_DEVICE) */
+#if defined(HAVE_HOST_BLOCK_DEVICE)
+        [BLOCKDEV_DRIVER_HOST_DEVICE] = "host_device",
+#endif /* defined(HAVE_HOST_BLOCK_DEVICE) */
+        [BLOCKDEV_DRIVER_HTTP] = "http",
+        [BLOCKDEV_DRIVER_HTTPS] = "https",
+#if defined(CONFIG_BLKIO)
+        [BLOCKDEV_DRIVER_IO_URING] = "io_uring",
+#endif /* defined(CONFIG_BLKIO) */
+        [BLOCKDEV_DRIVER_ISCSI] = "iscsi",
+        [BLOCKDEV_DRIVER_LUKS] = "luks",
+        [BLOCKDEV_DRIVER_NBD] = "nbd",
+        [BLOCKDEV_DRIVER_NFS] = "nfs",
+        [BLOCKDEV_DRIVER_NULL_AIO] = "null-aio",
+        [BLOCKDEV_DRIVER_NULL_CO] = "null-co",
+        [BLOCKDEV_DRIVER_NVME] = "nvme",
+#if defined(CONFIG_BLKIO)
+        [BLOCKDEV_DRIVER_NVME_IO_URING] = "nvme-io_uring",
+#endif /* defined(CONFIG_BLKIO) */
+        [BLOCKDEV_DRIVER_PARALLELS] = "parallels",
+        [BLOCKDEV_DRIVER_PREALLOCATE] = "preallocate",
+        [BLOCKDEV_DRIVER_QCOW] = "qcow",
+        [BLOCKDEV_DRIVER_QCOW2] = "qcow2",
+        [BLOCKDEV_DRIVER_QED] = "qed",
+        [BLOCKDEV_DRIVER_QUORUM] = "quorum",
+        [BLOCKDEV_DRIVER_RAW] = "raw",
+        [BLOCKDEV_DRIVER_RBD] = "rbd",
+#if defined(CONFIG_REPLICATION)
+        [BLOCKDEV_DRIVER_REPLICATION] = "replication",
+#endif /* defined(CONFIG_REPLICATION) */
+        [BLOCKDEV_DRIVER_SSH] = "ssh",
+        [BLOCKDEV_DRIVER_THROTTLE] = "throttle",
+        [BLOCKDEV_DRIVER_VDI] = "vdi",
+        [BLOCKDEV_DRIVER_VHDX] = "vhdx",
+#if defined(CONFIG_BLKIO)
+        [BLOCKDEV_DRIVER_VIRTIO_BLK_VFIO_PCI] = "virtio-blk-vfio-pci",
+#endif /* defined(CONFIG_BLKIO) */
+#if defined(CONFIG_BLKIO)
+        [BLOCKDEV_DRIVER_VIRTIO_BLK_VHOST_USER] = "virtio-blk-vhost-user",
+#endif /* defined(CONFIG_BLKIO) */
+#if defined(CONFIG_BLKIO)
+        [BLOCKDEV_DRIVER_VIRTIO_BLK_VHOST_VDPA] = "virtio-blk-vhost-vdpa",
+#endif /* defined(CONFIG_BLKIO) */
+        [BLOCKDEV_DRIVER_VMDK] = "vmdk",
+        [BLOCKDEV_DRIVER_VPC] = "vpc",
+        [BLOCKDEV_DRIVER_VVFAT] = "vvfat",
+    },
+    .size = BLOCKDEV_DRIVER__MAX
+};
+
+/* File: qemu/block.c, starting at line 451 */
+BlockDriver *bdrv_find_format(const char *format_name)
+{
+    BlockDriver *drv1;
+    int i;
+
+    GLOBAL_STATE_CODE();
+
+    drv1 = bdrv_do_find_format(format_name);
+    if (drv1) {
+        return drv1;
+    }
+
+    /* The driver isn't registered, maybe we need to load a module */
+    for (i = 0; i < (int)ARRAY_SIZE(block_driver_modules); ++i) {
+        if (!strcmp(block_driver_modules[i].format_name, format_name)) {
+            Error *local_err = NULL;
+            int rv = block_module_load(block_driver_modules[i].library_name,
+                                       &local_err);
+            if (rv > 0) {
+                return bdrv_do_find_format(format_name);
+            } else if (rv < 0) {
+                error_report_err(local_err);
+            }
+            break;
+        }
+    }
+    return NULL;
+}
+BlockDriverState *bdrv_lookup_bs(const char *device,
+                                 const char *node_name,
+                                 Error **errp)
+{
+    BlockBackend *blk;
+    BlockDriverState *bs;
+
+    GLOBAL_STATE_CODE();
+
+    if (device) {
+        blk = blk_by_name(device);
+
+        if (blk) {
+            bs = blk_bs(blk);
+            if (!bs) {
+                error_setg(errp, "Device '%s' has no medium", device);
+            }
+
+            return bs;
+        }
+    }
+
+    if (node_name) {
+        bs = bdrv_find_node(node_name);
+
+        if (bs) {
+            return bs;
+        }
+    }
+
+    error_setg(errp, "Cannot find device=\'%s\' nor node-name=\'%s\'",
+                     device ? device : "",
+                     node_name ? node_name : "");
+    return NULL;
+}
+
+/* File: qemu/block/amend.c, starting at line 81 */
+static const JobDriver blockdev_amend_job_driver = {
+    .instance_size = sizeof(BlockdevAmendJob),
+    .run           = blockdev_amend_run,
+    .free          = blockdev_amend_free,
+};
+void qmp_x_blockdev_amend(const char *job_id,
+                          const char *node_name,
+                          BlockdevAmendOptions *options,
+                          bool has_force,
+                          bool force,
+                          Error **errp)
+{
+    BlockdevAmendJob *s;
+    const char *fmt = BlockdevDriver_str(options->driver);
+    BlockDriver *drv = bdrv_find_format(fmt);
+    BlockDriverState *bs;
+    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    bs = bdrv_lookup_bs(NULL, node_name, errp);
+    if (!bs) {
+        return;
+    }
+    if (!drv) {
+        error_setg(errp, "Block driver '%s' not found or not supported", fmt);
+        return;
+    }
+    if (bdrv_uses_whitelist() && !bdrv_is_whitelisted(drv, false)) {
+        error_setg(errp, "Driver is not whitelisted");
+        return;
+    }
+    if (bs->drv != drv) {
+        error_setg(errp,
+                   "x-blockdev-amend doesn't support changing the block driver");
+        return;
+    }
+    if (!drv->bdrv_co_amend) {
+        error_setg(errp, "Driver does not support x-blockdev-amend");
+        return;
+    }
+    s = job_create(job_id, &blockdev_amend_job_driver, NULL,
+                   bdrv_get_aio_context(bs), JOB_DEFAULT | JOB_MANUAL_DISMISS,
+                   NULL, NULL, errp);
+}
+
+/* File: qemu/block/create.c, starting at line 56 */
+static const JobDriver blockdev_create_job_driver = {
+    .instance_size = sizeof(BlockdevCreateJob),
+    .run           = blockdev_create_run,
+};
+void qmp_blockdev_create(const char *job_id, BlockdevCreateOptions *options,
+                         Error **errp)
+{
+    BlockdevCreateJob *s;
+    const char *fmt = BlockdevDriver_str(options->driver);
+    BlockDriver *drv = bdrv_find_format(fmt);
+    if (!drv) {
+        error_setg(errp, "Block driver '%s' not found or not supported", fmt);
+        return;
+    }
+    if (bdrv_uses_whitelist() && !bdrv_is_whitelisted(drv, false)) {
+        error_setg(errp, "Driver is not whitelisted");
+        return;
+    }
+    if (!has_bdrv_co_create(drv)) {
+        error_setg(errp, "Driver does not support blockdev-create");
+        return;
+    }
+    s = job_create(job_id, &blockdev_create_job_driver, NULL,
+                   qemu_get_aio_context(), JOB_DEFAULT | JOB_MANUAL_DISMISS,
+                   NULL, NULL, errp);
+}
+
+/* File: qemu/blockjob.c, starting at line 478 */
+void *block_job_create(const char *job_id, const BlockJobDriver *driver,
+                       JobTxn *txn, BlockDriverState *bs, uint64_t perm,
+                       uint64_t shared_perm, int64_t speed, int flags,
+                       BlockCompletionFunc *cb, void *opaque, Error **errp)
+{
+    BlockJob *job;
+    int ret;
+    GLOBAL_STATE_CODE();
+
+    if (job_id == NULL && !(flags & JOB_INTERNAL)) {
+        job_id = bdrv_get_device_name(bs);
+    }
+
+    job = job_create(job_id, &driver->job_driver, txn, bdrv_get_aio_context(bs),
+                     flags, cb, opaque, errp);
+    if (job == NULL) {
+        return NULL;
+    }
+
+    assert(is_block_job(&job->job));
+    assert(job->job.driver->free == &block_job_free);
+    assert(job->job.driver->user_resume == &block_job_user_resume);
+
+    ratelimit_init(&job->limit);
+
+    job->finalize_cancelled_notifier.notify = block_job_event_cancelled_locked;
+    job->finalize_completed_notifier.notify = block_job_event_completed_locked;
+    job->pending_notifier.notify = block_job_event_pending_locked;
+    job->ready_notifier.notify = block_job_event_ready_locked;
+    job->idle_notifier.notify = block_job_on_idle_locked;
+
+    WITH_JOB_LOCK_GUARD() {
+        notifier_list_add(&job->job.on_finalize_cancelled,
+                          &job->finalize_cancelled_notifier);
+        notifier_list_add(&job->job.on_finalize_completed,
+                          &job->finalize_completed_notifier);
+        notifier_list_add(&job->job.on_pending, &job->pending_notifier);
+        notifier_list_add(&job->job.on_ready, &job->ready_notifier);
+        notifier_list_add(&job->job.on_idle, &job->idle_notifier);
+    }
+
+    error_setg(&job->blocker, "block device is in use by block job: %s",
+               job_type_str(&job->job));
+
+    ret = block_job_add_bdrv(job, "main node", bs, perm, shared_perm, errp);
+    if (ret < 0) {
+        goto fail;
+    }
+
+    bdrv_op_unblock(bs, BLOCK_OP_TYPE_DATAPLANE, job->blocker);
+
+    if (!block_job_set_speed(job, speed, errp)) {
+        goto fail;
+    }
+
+    return job;
+
+fail:
+    job_early_fail(&job->job);
+    return NULL;
+}
+
+/* File: qemu/include/qapi/error.h, starting at line 317 */
+#define error_setg(errp, fmt, ...)                              \
+    error_setg_internal((errp), __FILE__, __LINE__, __func__,   \
+                        (fmt), ## __VA_ARGS__)
+
+/* File: qemu/include/qemu/compiler.h, starting at line 69 */
+#define QEMU_BUILD_BUG_ON_STRUCT(x) \
+    struct { \
+        int:(x) ? -1 : 1; \
+    }
+#define QEMU_BUILD_BUG_ON_ZERO(x) (sizeof(QEMU_BUILD_BUG_ON_STRUCT(x)) - \
+                                   sizeof(QEMU_BUILD_BUG_ON_STRUCT(x)))
+
+/* File: qemu/include/qemu/job.h, starting at line 42 */
+typedef struct Job {
+    char *id;
+    const JobDriver *driver;
+    bool auto_finalize;
+    bool auto_dismiss;
+    BlockCompletionFunc *cb;
+    void *opaque;
+    ProgressMeter progress;
+    AioContext *aio_context;
+    int refcnt;
+    QEMUTimer sleep_timer;
+    int pause_count;
+    bool busy;
+    bool paused;
+    Error *err;
+    NotifierList on_finalize_cancelled;
+    NotifierList on_finalize_completed;
+    NotifierList on_pending;
+    NotifierList on_ready;
+    NotifierList on_idle;
+    QLIST_ENTRY(Job) job_list;
+} Job;
+struct JobDriver {
+    size_t instance_size;
+    int coroutine_fn (*run)(Job *job, Error **errp);
+    void (*user_resume)(Job *job);
+    void (*free)(Job *job);
+};
+
+/* File: qemu/include/qemu/main-loop.h, starting at line 289 */
+#define GLOBAL_STATE_CODE()                                         \
+    do {                                                            \
+        assert(qemu_in_main_thread());                              \
+    } while (0)
+
+/* File: qemu/include/qemu/module.h, starting at line 64 */
+#define block_module_load(lib, errp) module_load("block-", lib, errp)
+
+/* File: qemu/include/qemu/osdep.h, starting at line 467 */
+#define QEMU_IS_ARRAY(x) (!__builtin_types_compatible_p(typeof(x), \
+                                                        typeof(&(x)[0])))
+#define ARRAY_SIZE(x) ((sizeof(x) / sizeof((x)[0])) + \
+                       QEMU_BUILD_BUG_ON_ZERO(!QEMU_IS_ARRAY(x)))
+
+/* File: qemu/job.c, starting at line 53 */
+QemuMutex job_mutex;
+void *job_create(const char *job_id, const JobDriver *driver, JobTxn *txn,
+                 AioContext *ctx, int flags, BlockCompletionFunc *cb,
+                 void *opaque, Error **errp)
+{
+    Job *job;
+    JOB_LOCK_GUARD();
+    if (job_id) {
+        if (flags & JOB_INTERNAL) {
+            error_setg(errp, "Cannot specify job ID for internal job");
+            return NULL;
+        }
+        if (!id_wellformed(job_id)) {
+            error_setg(errp, "Invalid job ID '%s'", job_id);
+            return NULL;
+        }
+        if (job_get_locked(job_id)) {
+            error_setg(errp, "Job ID '%s' already in use", job_id);
+            return NULL;
+        }
+    } else if (!(flags & JOB_INTERNAL)) {
+        error_setg(errp, "An explicit job ID is required");
+        return NULL;
+    }
+    job = g_malloc0(driver->instance_size);
+    job->driver        = driver;
+    job->id            = g_strdup(job_id);
+    job->refcnt        = 1;
+    job->aio_context   = ctx;
+    job->busy          = false;
+    job->paused        = true;
+    job->pause_count   = 1;
+    job->auto_finalize = !(flags & JOB_MANUAL_FINALIZE);
+    job->auto_dismiss  = !(flags & JOB_MANUAL_DISMISS);
+    job->cb            = cb;
+    job->opaque        = opaque;
+    progress_init(&job->progress);
+    notifier_list_init(&job->on_finalize_cancelled);
+    notifier_list_init(&job->on_finalize_completed);
+    notifier_list_init(&job->on_pending);
+    notifier_list_init(&job->on_ready);
+    notifier_list_init(&job->on_idle);
+    job_state_transition_locked(job, JOB_STATUS_CREATED);
+    aio_timer_init(qemu_get_aio_context(), &job->sleep_timer,
+                   QEMU_CLOCK_REALTIME, SCALE_NS,
+                   job_sleep_timer_cb, job);
+    QLIST_INSERT_HEAD(&jobs, job, job_list);
+    if (!txn) {
+        txn = job_txn_new();
+        job_txn_add_job_locked(txn, job);
+        job_txn_unref_locked(txn);
+    } else {
+        job_txn_add_job_locked(txn, job);
+    }
+    return job;
+}
+static void coroutine_fn job_co_entry(void *opaque)
+{
+    Job *job = opaque;
+    int ret;
+    assert(job && job->driver && job->driver->run);
+    WITH_JOB_LOCK_GUARD() {
+        assert(job->aio_context == qemu_get_current_aio_context());
+        job_pause_point_locked(job);
+    }
+// CHECK THIS INDIRECT CALL (original line 1121, column 11)
+    ret = job->driver->run(..., ...);
+}
+
+/* File: qemu/migration/savevm.c, starting at line 3363 */
+static const JobDriver snapshot_load_job_driver = {
+    .instance_size = sizeof(SnapshotJob),
+    .run           = snapshot_load_job_run,
+};
+static const JobDriver snapshot_save_job_driver = {
+    .instance_size = sizeof(SnapshotJob),
+    .run           = snapshot_save_job_run,
+};
+static const JobDriver snapshot_delete_job_driver = {
+    .instance_size = sizeof(SnapshotJob),
+    .run           = snapshot_delete_job_run,
+};
+void qmp_snapshot_save(const char *job_id,
+                       const char *tag,
+                       const char *vmstate,
+                       strList *devices,
+                       Error **errp)
+{
+    SnapshotJob *s;
+    s = job_create(job_id, &snapshot_save_job_driver, NULL,
+                   qemu_get_aio_context(), JOB_MANUAL_DISMISS,
+                   NULL, NULL, errp);
+}
+void qmp_snapshot_load(const char *job_id,
+                       const char *tag,
+                       const char *vmstate,
+                       strList *devices,
+                       Error **errp)
+{
+    SnapshotJob *s;
+    s = job_create(job_id, &snapshot_load_job_driver, NULL,
+                   qemu_get_aio_context(), JOB_MANUAL_DISMISS,
+                   NULL, NULL, errp);
+}
+void qmp_snapshot_delete(const char *job_id,
+                         const char *tag,
+                         strList *devices,
+                         Error **errp)
+{
+    SnapshotJob *s;
+    s = job_create(job_id, &snapshot_delete_job_driver, NULL,
+                   qemu_get_aio_context(), JOB_MANUAL_DISMISS,
+                   NULL, NULL, errp);
+}
+

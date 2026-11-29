@@ -1,0 +1,6 @@
+{
+  "archive": "xen-4.18.0.tar.gz",
+  "archive_root": "xen-RELEASE-4.18.0",
+  "url": "https://codeload.github.com/xen-project/xen/tar.gz/refs/tags/RELEASE-4.18.0",
+  "sha256": "4d68df0303337b0b4eef329ba9247727de1b8a79d86f83db3f051df7c44d2275"
+}

@@ -1,0 +1,20 @@
+{
+  "reason": "The indirect call invokes `macreg_writeops[index]`. The array is statically initialized with pointers to `mac_writereg`, `set_dlen`, `set_tctl`, `set_mdic`, `set_ics`, `set_16bit`, `set_imc`, `set_ims`, `set_icr`, `set_eecd`, `set_rx_control`, `set_ctrl`, `set_11bit`, `set_13bit`, and `set_4bit`. All these functions are referenced in the provided initializer list, making them valid targets.",
+  "targets": [
+    "mac_writereg",
+    "set_dlen",
+    "set_tctl",
+    "set_mdic",
+    "set_ics",
+    "set_16bit",
+    "set_imc",
+    "set_ims",
+    "set_icr",
+    "set_eecd",
+    "set_rx_control",
+    "set_ctrl",
+    "set_11bit",
+    "set_13bit",
+    "set_4bit"
+  ]
+}

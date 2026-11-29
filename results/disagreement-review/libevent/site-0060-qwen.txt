@@ -1,0 +1,6 @@
+{
+  "reason": "The call uses `base->evsigsel->del`. The provided code shows `evsig_init_` assigns `base->evsigsel = &evsigops`, making `evsig_del` the target. No other assignments to `evsigsel` are shown, and `nil_eventop` is only assigned to `base->evsel`, not `evsigsel`.",
+  "targets": [
+    "evsig_del"
+  ]
+}

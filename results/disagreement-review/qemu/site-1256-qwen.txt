@@ -1,0 +1,6 @@
+{
+  "reason": "The indirect call `iocb->common.cb(...)` in `nvme_dsm_cb` invokes the callback stored in the `NvmeDSMAIOCB` structure. This structure is allocated in `nvme_dsm` via `blk_aio_get`, which passes `nvme_misc_cb` as the `cb` argument. `qemu_aio_get` stores this pointer in `acb->cb`. No other code path in the provided excerpt assigns a different function to this specific AIOCB's callback field before the call site is reached.",
+  "targets": [
+    "nvme_misc_cb"
+  ]
+}

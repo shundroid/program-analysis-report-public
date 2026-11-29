@@ -1,0 +1,26 @@
+{
+  "reason": "The indirect call invokes `e->cb`, which is assigned from the `cb` argument in `qemu_add_vm_change_state_handler_prio`. The supplied code shows multiple calls to this registration function with specific static handler functions (e.g., `audio_vm_change_state_handler`, `gdb_vm_state_change`, `cpu_update_state`). Since `vm_state_notify` iterates over all registered entries, any function passed as `cb` in the provided excerpts is a valid target.",
+  "targets": [
+    "audio_vm_change_state_handler",
+    "tpm_emulator_vm_state_change",
+    "blk_vm_state_changed",
+    "gdb_vm_state_change",
+    "postload_update_cb",
+    "virtio_blk_dma_restart_cb",
+    "kvmclock_vm_state_change",
+    "kvm_pit_vm_state_change",
+    "kvmvapic_vm_state_change",
+    "ide_restart_cb",
+    "e1000e_vm_state_change",
+    "igb_vm_state_change",
+    "scsi_dma_restart_cb",
+    "usb_ehci_vm_state_change",
+    "vfio_vmstate_change",
+    "virtio_rng_vm_state_change",
+    "virtio_vmstate_change",
+    "net_vm_change_state_handler",
+    "memory_vm_change_state_handler",
+    "cpu_update_state",
+    "sev_vm_state_change"
+  ]
+}

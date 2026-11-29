@@ -1,0 +1,168 @@
+/* File: qemu/include/qemu/readline.h, starting at line 16 */
+typedef struct ReadLineState {
+    char cmd_buf[READLINE_CMD_BUF_SIZE + 1];
+    int cmd_buf_index;
+    int cmd_buf_size;
+
+    char last_cmd_buf[READLINE_CMD_BUF_SIZE + 1];
+    int last_cmd_buf_index;
+    int last_cmd_buf_size;
+
+    int esc_state;
+    int esc_param;
+
+    char *history[READLINE_MAX_CMDS];
+    int hist_entry;
+
+    ReadLineCompletionFunc *completion_finder;
+    char *completions[READLINE_MAX_COMPLETIONS];
+    int nb_completions;
+    int completion_index;
+
+    ReadLineFunc *readline_func;
+    void *readline_opaque;
+    int read_password;
+    char prompt[256];
+
+    ReadLinePrintfFunc *printf_func;
+    ReadLineFlushFunc *flush_func;
+    void *opaque;
+} ReadLineState;
+
+/* File: qemu/include/qemu/thread.h, starting at line 41 */
+typedef void (*QemuMutexLockFunc)(QemuMutex *m, const char *f, int l);
+
+/* File: qemu/monitor/hmp.c, starting at line 51 */
+void monitor_read_command(MonitorHMP *mon, int show_prompt)
+{
+    if (!mon->rs) {
+        return;
+    }
+    readline_start(mon->rs, "(qemu) ", 0, monitor_command_cb, NULL);
+    if (show_prompt) {
+        readline_show_prompt(mon->rs);
+    }
+}
+void monitor_init_hmp(Chardev *chr, bool use_readline, Error **errp)
+{
+    MonitorHMP *mon = g_new0(MonitorHMP, 1);
+    if (!qemu_chr_fe_init(&mon->common.chr, chr, errp)) {
+        g_free(mon);
+        return;
+    }
+    monitor_data_init(&mon->common, false, false, false);
+    mon->use_readline = use_readline;
+    if (mon->use_readline) {
+        mon->rs = readline_init(monitor_readline_printf,
+                                monitor_readline_flush,
+                                mon,
+                                monitor_find_completion);
+        monitor_read_command(mon, 0);
+    }
+}
+
+/* File: qemu/monitor/monitor.c, starting at line 550 */
+static void monitor_accept_input(void *opaque)
+{
+    Monitor *mon = opaque;
+    qemu_mutex_lock(&mon->mon_lock);
+    if (!monitor_is_qmp(mon) && mon->reset_seen) {
+        MonitorHMP *hmp_mon = container_of(mon, MonitorHMP, common);
+        assert(hmp_mon->rs);
+        readline_restart(hmp_mon->rs);
+        qemu_mutex_unlock(&mon->mon_lock);
+        readline_show_prompt(hmp_mon->rs);
+    } else {
+        qemu_mutex_unlock(&mon->mon_lock);
+    }
+}
+
+/* File: qemu/util/qsp.c, starting at line 128 */
+QemuMutexLockFunc qemu_mutex_lock_func = qemu_mutex_lock_impl;
+
+/* File: qemu/util/readline.c, starting at line 35 */
+void readline_show_prompt(ReadLineState *rs)
+{
+// CHECK THIS INDIRECT CALL (original line 37, column 5)
+    rs->printf_func(..., ..., ...);
+}
+static void readline_completion(ReadLineState *rs)
+{
+    char *cmdline;
+    rs->nb_completions = 0;
+    cmdline = g_strndup(rs->cmd_buf, rs->cmd_buf_index);
+    rs->completion_finder(rs->opaque, cmdline);
+    g_free(cmdline);
+    if (rs->nb_completions <= 0) {
+        return;
+    }
+    if (rs->nb_completions == 1) {
+        len = strlen(rs->completions[0]);
+        for (i = rs->completion_index; i < len; i++) {
+            readline_insert_char(rs, rs->completions[0][i]);
+        }
+        /* extra space for next argument. XXX: make it more generic */
+        if (len > 0 && rs->completions[0][len - 1] != '/') {
+            readline_insert_char(rs, ' ');
+        }
+    } else {
+        qsort(rs->completions, rs->nb_completions, sizeof(char *),
+              completion_comp);
+        rs->printf_func(rs->opaque, "\n");
+        max_width = 0;
+        max_prefix = 0;
+        for (i = 0; i < rs->nb_completions; i++) {
+            len = strlen(rs->completions[i]);
+            if (i == 0) {
+                max_prefix = len;
+            } else {
+                if (len < max_prefix) {
+                    max_prefix = len;
+                }
+                for (j = 0; j < max_prefix; j++) {
+                    if (rs->completions[i][j] != rs->completions[0][j]) {
+                        max_prefix = j;
+                    }
+                }
+            }
+            if (len > max_width) {
+                max_width = len;
+            }
+        }
+        if (max_prefix > 0)
+            for (i = rs->completion_index; i < max_prefix; i++) {
+                readline_insert_char(rs, rs->completions[0][i]);
+            }
+        max_width += 2;
+        if (max_width < 10) {
+            max_width = 10;
+        } else if (max_width > 80) {
+            max_width = 80;
+        }
+        nb_cols = 80 / max_width;
+        j = 0;
+        for (i = 0; i < rs->nb_completions; i++) {
+            rs->printf_func(rs->opaque, "%-*s", max_width, rs->completions[i]);
+            if (++j == nb_cols || i == (rs->nb_completions - 1)) {
+                rs->printf_func(rs->opaque, "\n");
+                j = 0;
+            }
+        }
+        readline_show_prompt(rs);
+    }
+}
+static void readline_clear_screen(ReadLineState *rs)
+{
+    rs->printf_func(rs->opaque, "\033[2J\033[1;1H");
+    readline_show_prompt(rs);
+}
+ReadLineState *readline_init(ReadLinePrintfFunc *printf_func,
+                             ReadLineFlushFunc *flush_func,
+                             void *opaque,
+                             ReadLineCompletionFunc *completion_finder)
+{
+    ReadLineState *rs = g_new0(ReadLineState, 1);
+    rs->printf_func = printf_func;
+    return rs;
+}
+

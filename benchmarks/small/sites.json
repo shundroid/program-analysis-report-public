@@ -1,0 +1,98 @@
+[
+  {
+    "file": "path.c",
+    "line": 16,
+    "targets": [
+      "fn1"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "context.c",
+    "line": 12,
+    "targets": [
+      "fn1"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "context.c",
+    "line": 13,
+    "targets": [
+      "fn2"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "array.c",
+    "line": 9,
+    "targets": [
+      "fn1"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "array.c",
+    "line": 10,
+    "targets": [
+      "fn2"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "flow.c",
+    "line": 8,
+    "targets": [
+      "fn2"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "fn1",
+      "fn2"
+    ]
+  },
+  {
+    "file": "type-shortcut.c",
+    "line": 8,
+    "targets": [
+      "on_signal"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "on_io",
+      "on_signal"
+    ]
+  },
+  {
+    "file": "type-shortcut.c",
+    "line": 11,
+    "targets": [
+      "on_io"
+    ],
+    "complete": true,
+    "kallgraph": [
+      "on_io",
+      "on_signal"
+    ]
+  }
+]

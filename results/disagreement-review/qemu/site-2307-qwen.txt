@@ -1,0 +1,4 @@
+{
+  "reason": "The indirect call invokes `fn`, which is assigned from `ss`, `sd`, `pd`, or `ps` based on prefix and VEX length. The provided code defines the `gen_*` functions and the `FP_SSE` macro invocations but omits the `FP_SSE` macro definition itself, which is required to map these invocations to specific helper function pointers (e.g., `helper_addps`). Without the macro definition, the specific helper names cannot be determined from the supplied text.",
+  "targets": []
+}

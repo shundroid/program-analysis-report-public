@@ -1,0 +1,4 @@
+{
+  "reason": "The pointer `data->hooks.apply.pre` is assigned via `LIVEPATCH_ASSIGN_SINGLE_HOOK` from an ELF section, but the specific function address is determined by external payload data not present in the source. No specific function definitions or assignments to this pointer are visible in the provided code excerpt.",
+  "targets": []
+}

@@ -1,0 +1,1243 @@
+{
+  "seed": 20261128,
+  "projects": {
+    "libevent": {
+      "llm_only": {
+        "feasible": 0,
+        "infeasible": 0,
+        "uncertain": 0
+      },
+      "kallgraph_only": {
+        "feasible": 0,
+        "infeasible": 5,
+        "uncertain": 0
+      }
+    },
+    "xen": {
+      "llm_only": {
+        "feasible": 0,
+        "infeasible": 5,
+        "uncertain": 0
+      },
+      "kallgraph_only": {
+        "feasible": 3,
+        "infeasible": 2,
+        "uncertain": 0
+      }
+    },
+    "qemu": {
+      "llm_only": {
+        "feasible": 5,
+        "infeasible": 0,
+        "uncertain": 0
+      },
+      "kallgraph_only": {
+        "feasible": 2,
+        "infeasible": 3,
+        "uncertain": 0
+      }
+    }
+  },
+  "total": {
+    "llm_only": {
+      "feasible": 5,
+      "infeasible": 5,
+      "uncertain": 0
+    },
+    "kallgraph_only": {
+      "feasible": 5,
+      "infeasible": 10,
+      "uncertain": 0
+    }
+  },
+  "cases": {
+    "libevent": [
+      {
+        "case_id": "libevent-01",
+        "direction": "kallgraph_only",
+        "candidate": "evsig_del",
+        "site": "libevent-5df3037d10556bfcb675bc73e516978b75fc7bc7/evmap.c:403",
+        "caller": "evmap_io_del_",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/libevent/site-0058.c.txt",
+        "qwen_answer": "disagreement-review/libevent/site-0058-qwen.txt",
+        "reason": "The call reads the delete slot of base->evsel. In this build, that field selects the epoll, poll, or select table, with an optional epoll changelist table and a temporary stub during reinitialization. The static evsig_del is installed in evsigops, which initializes the separate base->evsigsel field.",
+        "evidence": [
+          {
+            "file": "evmap.c",
+            "line": 356,
+            "detail": "Loads the I/O backend from base->evsel."
+          },
+          {
+            "file": "evmap.c",
+            "line": 403,
+            "detail": "Calls the selected backend's delete slot."
+          },
+          {
+            "file": "event.c",
+            "line": 692,
+            "detail": "Initializes base->evsel from eventops, which contains epollops, pollops, and selectops in event_core.bc."
+          },
+          {
+            "file": "epoll.c",
+            "line": 181,
+            "detail": "The optional changelist mode replaces base->evsel with epollops_changelist."
+          },
+          {
+            "file": "event.c",
+            "line": 1002,
+            "detail": "Reinitialization temporarily installs nil_eventop, whose delete slot is nil_backend_del."
+          },
+          {
+            "file": "signal.c",
+            "line": 100,
+            "detail": "Initializes the evsigops delete slot with evsig_del."
+          },
+          {
+            "file": "signal.c",
+            "line": 206,
+            "detail": "Assigns evsigops to base->evsigsel."
+          }
+        ]
+      },
+      {
+        "case_id": "libevent-02",
+        "direction": "kallgraph_only",
+        "candidate": "bufferevent_run_deferred_callbacks_locked",
+        "site": "libevent-5df3037d10556bfcb675bc73e516978b75fc7bc7/event.c:1710",
+        "caller": "event_process_active_single_queue",
+        "ordinal": 3,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/libevent/site-0049.c.txt",
+        "qwen_answer": "disagreement-review/libevent/site-0049-qwen.txt",
+        "reason": "With BEV_OPT_UNLOCK_CALLBACKS clear, bufferevent initialization stores the static candidate as the deferred record's self callback and tags the record EV_CLOSURE_CB_SELF. That closure dispatches at line 1697. The third indirect call, at line 1710, requires an event-finalization closure and reads the pointer installed by event_finalize_nolock_.",
+        "evidence": [
+          {
+            "file": "bufferevent.c",
+            "line": 356,
+            "detail": "Tests BEV_OPT_UNLOCK_CALLBACKS to choose the deferred callback."
+          },
+          {
+            "file": "bufferevent.c",
+            "line": 366,
+            "detail": "The else branch passes bufferevent_run_deferred_callbacks_locked to event_deferred_cb_init_."
+          },
+          {
+            "file": "event.c",
+            "line": 3102,
+            "detail": "Stores the supplied function in evcb_selfcb and sets EV_CLOSURE_CB_SELF at line 3105."
+          },
+          {
+            "file": "event.c",
+            "line": 1697,
+            "detail": "Invokes the stored self callback in the EV_CLOSURE_CB_SELF branch."
+          },
+          {
+            "file": "event.c",
+            "line": 1700,
+            "detail": "The event-finalization branches load evcb_evfinalize at line 1706 and invoke it at line 1710."
+          },
+          {
+            "file": "event.c",
+            "line": 2254,
+            "detail": "Event finalization writes its own callback pointer after setting the event-finalization closure."
+          }
+        ]
+      },
+      {
+        "case_id": "libevent-03",
+        "direction": "kallgraph_only",
+        "candidate": "bufferevent_finalize_cb_",
+        "site": "libevent-5df3037d10556bfcb675bc73e516978b75fc7bc7/event.c:799",
+        "caller": "event_base_cancel_single_callback_",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/libevent/site-0040.c.txt",
+        "qwen_answer": "disagreement-review/libevent/site-0040-qwen.txt",
+        "reason": "When the last bufferevent reference is dropped, bufferevent_finalize_cb_ is passed through event_callback_finalize_many_ and stored with EV_CLOSURE_CB_FINALIZE, even if the selected record is embedded in a struct event. During base teardown, that closure dispatches at line 805. The first indirect call, at line 799, requires EV_CLOSURE_EVENT_FINALIZE or EV_CLOSURE_EVENT_FINALIZE_FREE.",
+        "evidence": [
+          {
+            "file": "bufferevent.c",
+            "line": 715,
+            "detail": "The finalization path follows the reference count dropping to zero."
+          },
+          {
+            "file": "bufferevent.c",
+            "line": 737,
+            "detail": "Passes bufferevent_finalize_cb_ and the callback array to event_callback_finalize_many_."
+          },
+          {
+            "file": "event.c",
+            "line": 2334,
+            "detail": "Forwards the finalizer for the currently executing record, or for the first record at line 2343 if none is executing."
+          },
+          {
+            "file": "event.c",
+            "line": 2299,
+            "detail": "Sets EV_CLOSURE_CB_FINALIZE and stores the supplied pointer in evcb_cbfinalize at line 2300."
+          },
+          {
+            "file": "event.c",
+            "line": 799,
+            "detail": "Invokes evcb_evfinalize under the two event-finalization cases."
+          },
+          {
+            "file": "event.c",
+            "line": 805,
+            "detail": "Invokes evcb_cbfinalize under the separate EV_CLOSURE_CB_FINALIZE case."
+          }
+        ]
+      },
+      {
+        "case_id": "libevent-04",
+        "direction": "kallgraph_only",
+        "candidate": "evsig_add",
+        "site": "libevent-5df3037d10556bfcb675bc73e516978b75fc7bc7/evmap.c:337",
+        "caller": "evmap_io_add_",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/libevent/site-0057.c.txt",
+        "qwen_answer": "disagreement-review/libevent/site-0057-qwen.txt",
+        "reason": "The call reads the add slot of base->evsel, which is selected from the compiled I/O backends. The optional epoll changelist table supplies event_changelist_add_, and the temporary reinitialization stub has a null add slot. The static evsig_add is installed in evsigops, which is assigned to base->evsigsel.",
+        "evidence": [
+          {
+            "file": "evmap.c",
+            "line": 275,
+            "detail": "Loads the I/O backend from base->evsel."
+          },
+          {
+            "file": "evmap.c",
+            "line": 337,
+            "detail": "Invokes that backend's add slot when the requested I/O interests change."
+          },
+          {
+            "file": "event.c",
+            "line": 692,
+            "detail": "Selects base->evsel from eventops, which contains epollops, pollops, and selectops in event_core.bc."
+          },
+          {
+            "file": "epoll.c",
+            "line": 102,
+            "detail": "Initializes the optional epoll changelist table's add slot with event_changelist_add_."
+          },
+          {
+            "file": "event.c",
+            "line": 972,
+            "detail": "The temporary nil_eventop table has a null add slot."
+          },
+          {
+            "file": "signal.c",
+            "line": 99,
+            "detail": "Initializes the evsigops add slot with evsig_add."
+          },
+          {
+            "file": "signal.c",
+            "line": 206,
+            "detail": "Assigns evsigops to base->evsigsel."
+          }
+        ]
+      },
+      {
+        "case_id": "libevent-05",
+        "direction": "kallgraph_only",
+        "candidate": "epoll_nochangelist_del",
+        "site": "libevent-5df3037d10556bfcb675bc73e516978b75fc7bc7/evmap.c:493",
+        "caller": "evmap_signal_del_",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/libevent/site-0060.c.txt",
+        "qwen_answer": "disagreement-review/libevent/site-0060-qwen.txt",
+        "reason": "When the last watcher for a signal is removed, the call reads base->evsigsel->del. The compiled backends initialize that field through evsig_init_, which supplies evsig_del. The static epoll_nochangelist_del is installed in epollops, a table selected through base->evsel.",
+        "evidence": [
+          {
+            "file": "evmap.c",
+            "line": 481,
+            "detail": "Loads the signal backend from base->evsigsel."
+          },
+          {
+            "file": "evmap.c",
+            "line": 493,
+            "detail": "Invokes the signal backend's delete slot when the signal's event list becomes empty."
+          },
+          {
+            "file": "signal.c",
+            "line": 100,
+            "detail": "Initializes the evsigops delete slot with evsig_del."
+          },
+          {
+            "file": "signal.c",
+            "line": 206,
+            "detail": "Installs evsigops in base->evsigsel."
+          },
+          {
+            "file": "epoll.c",
+            "line": 220,
+            "detail": "Even when epoll is the I/O backend, epoll_init calls evsig_init_ to set up signals."
+          },
+          {
+            "file": "epoll.c",
+            "line": 121,
+            "detail": "Initializes the epollops delete slot with epoll_nochangelist_del."
+          },
+          {
+            "file": "event.c",
+            "line": 692,
+            "detail": "Assigns I/O tables from eventops, including epollops, to base->evsel."
+          }
+        ]
+      }
+    ],
+    "xen": [
+      {
+        "case_id": "xen-01",
+        "direction": "llm_only",
+        "candidate": "flush_tlb",
+        "site": "common/smp.c:101",
+        "caller": "smp_call_function_interrupt",
+        "ordinal": 2,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0585.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0585-qwen.txt",
+        "reason": "The build excludes the Xen-guest and Hyper-V-guest definitions of flush_tlb. The remaining definition is file-local to HAP and is stored in the paging dispatch table. Its SMP request passes a null callback, which takes the null branch before line 101.",
+        "evidence": [
+          {
+            "file": ".config",
+            "line": 33,
+            "detail": "The Xen-guest and Hyper-V-guest options are both disabled."
+          },
+          {
+            "file": "arch/x86/guest/Makefile",
+            "line": 3,
+            "detail": "The two guest implementations are built only when their respective options are enabled."
+          },
+          {
+            "file": "arch/x86/mm/hap/hap.c",
+            "line": 724,
+            "detail": "The HAP definition of flush_tlb has file-local linkage."
+          },
+          {
+            "file": "arch/x86/mm/hap/hap.c",
+            "line": 448,
+            "detail": "The function address is assigned to the domain's paging.flush_tlb field."
+          },
+          {
+            "file": "arch/x86/mm/hap/hap.c",
+            "line": 755,
+            "detail": "The HAP function passes NULL as the callback in its non-waiting SMP request."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 63,
+            "detail": "The SMP dispatcher stores the callback argument in call_data.func."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 87,
+            "detail": "A null callback takes the branch that clears the CPU from the selected mask and skips both calls."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-02",
+        "direction": "kallgraph_only",
+        "candidate": "time_calibration_std_rendezvous",
+        "site": "common/smp.c:93",
+        "caller": "smp_call_function_interrupt",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/xen/site-0584.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0584-qwen.txt",
+        "reason": "The rendezvous pointer starts at time_calibration_std_rendezvous and retains that value on a boot with a reliable, warp-free TSC and a non-TSC clocksource. Calibration passes the pointer with wait=1, so a selected online CPU invokes it at line 93.",
+        "evidence": [
+          {
+            "file": "arch/x86/time.c",
+            "line": 2103,
+            "detail": "The rendezvous pointer is initialized to time_calibration_std_rendezvous."
+          },
+          {
+            "file": "arch/x86/time.c",
+            "line": 2312,
+            "detail": "The no-op replacement requires selecting the TSC clocksource."
+          },
+          {
+            "file": "arch/x86/time.c",
+            "line": 2356,
+            "detail": "The TSC-resynchronizing replacement requires an unreliable TSC. The following call runs calibration with the pointer that remains selected."
+          },
+          {
+            "file": "arch/x86/time.c",
+            "line": 2118,
+            "detail": "Calibration selects the online CPUs and passes the rendezvous pointer to on_selected_cpus with wait=1."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 63,
+            "detail": "The dispatcher saves the callback and the wait flag in call_data."
+          },
+          {
+            "file": "arch/x86/smp.c",
+            "line": 318,
+            "detail": "The dispatch also invokes the handler locally when the current CPU is selected."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 93,
+            "detail": "This is the invocation for a selected CPU with a non-null callback and a set wait flag."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-03",
+        "direction": "llm_only",
+        "candidate": "sh_guess_wrmap",
+        "site": "arch/x86/mm/shadow/common.c:1898",
+        "caller": "sh_remove_write_access",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0144.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0144-qwen.txt",
+        "reason": "The first GUESS call requires a two-level guest paging mode and level == 1. That mode's callback is sh_guess_wrmap__guest_2. The build's macro expansion gives every definition a guest-level suffix, so there is no function definition named sh_guess_wrmap.",
+        "evidence": [
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1884,
+            "detail": "GUESS calls the current paging mode's shadow.guess_wrmap field."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1894,
+            "detail": "The GUESS expansion at line 1898 is inside the two-level branch and requires level == 1."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 2412,
+            "detail": "The two-level HVM paging case selects sh_paging_mode__guest_2."
+          },
+          {
+            "file": "arch/x86/mm/shadow/multi.c",
+            "line": 4134,
+            "detail": "Each guest-level paging table initializes the callback with its own expansion of sh_guess_wrmap."
+          },
+          {
+            "file": "arch/x86/mm/shadow/Makefile",
+            "line": 3,
+            "detail": "The HVM build uses the level-specific guest translation units."
+          },
+          {
+            "file": "arch/x86/mm/shadow/types.h",
+            "line": 231,
+            "detail": "The function name expands through INTERNAL_NAME using GUEST_PAGING_LEVELS."
+          },
+          {
+            "file": "arch/x86/mm/shadow/private.h",
+            "line": 142,
+            "detail": "Token pasting appends the __guest_<level> suffix to the definition and its references."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-04",
+        "direction": "kallgraph_only",
+        "candidate": "cpu_up_helper",
+        "site": "common/livepatch.c:2023",
+        "caller": "livepatch_action",
+        "ordinal": 2,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/xen/site-0423.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0423-qwen.txt",
+        "reason": "An accepted livepatch payload can bind its pre-apply hook slot to the Xen symbol cpu_up_helper through the loader's symbol relocation path. The loader validates the slot size, and the recorded indirect call has no function-type check. The address reaches line 2023 when the checked payload is applied and its dependency and expectation checks pass.",
+        "evidence": [
+          {
+            "file": "arch/x86/smp.c",
+            "line": 404,
+            "detail": "cpu_up_helper is defined with external linkage in the x86 build."
+          },
+          {
+            "file": "arch/x86/Makefile",
+            "line": 112,
+            "detail": "Livepatch builds include all symbols in Xen's symbol table."
+          },
+          {
+            "file": "common/livepatch_elf.c",
+            "line": 301,
+            "detail": "The loader resolves an external payload reference by looking up its name in Xen's symbol table."
+          },
+          {
+            "file": "arch/x86/livepatch.c",
+            "line": 302,
+            "detail": "The x86 relocation handler writes the resolved address value into the payload slot."
+          },
+          {
+            "file": "common/livepatch.c",
+            "line": 636,
+            "detail": "The single-hook loader assigns the loaded section address after checking its pointer-sized layout."
+          },
+          {
+            "file": "common/livepatch.c",
+            "line": 710,
+            "detail": "The pre-apply hook field is bound to the pre-apply hook section."
+          },
+          {
+            "file": "common/livepatch.c",
+            "line": 1160,
+            "detail": "Successful upload marks the payload checked."
+          },
+          {
+            "file": "common/livepatch.c",
+            "line": 2023,
+            "detail": "The apply branch dereferences and calls the enabled hook slot after the preceding checks."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-05",
+        "direction": "llm_only",
+        "candidate": "time_calibration_rendezvous_fn",
+        "site": "common/smp.c:93",
+        "caller": "smp_call_function_interrupt",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0584.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0584-qwen.txt",
+        "reason": "time_calibration_rendezvous_fn is a static function-pointer object. Calibration passes the function address stored in that object, so the SMP handler can invoke one of its assigned functions. The candidate name denotes the storage object itself.",
+        "evidence": [
+          {
+            "file": "arch/x86/time.c",
+            "line": 2102,
+            "detail": "The candidate is declared as a static pointer object initialized with time_calibration_std_rendezvous."
+          },
+          {
+            "file": "arch/x86/time.c",
+            "line": 2122,
+            "detail": "The argument to on_selected_cpus is the object's stored pointer value."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 78,
+            "detail": "The interrupt handler loads the stored callback value as its callee."
+          },
+          {
+            "file": "common/smp.c",
+            "line": 93,
+            "detail": "The waiting branch invokes the function designated by that value."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-06",
+        "direction": "llm_only",
+        "candidate": "sh_guess_wrmap",
+        "site": "arch/x86/mm/shadow/common.c:1942",
+        "caller": "sh_remove_write_access",
+        "ordinal": 11,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0154.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0154-qwen.txt",
+        "reason": "The level-3 GUESS call runs in the four-level paging branch and reads that mode's guess_wrmap field. The four-level table binds the field to sh_guess_wrmap__guest_4. The recorded build compiles the static definition through paging-level wrappers that suffix its name, so there is no unsuffixed sh_guess_wrmap definition.",
+        "evidence": [
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1884,
+            "detail": "GUESS calls the guess_wrmap field of the current vCPU's paging mode."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1933,
+            "detail": "This branch requires the current paging mode to have four guest levels."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1942,
+            "detail": "Indirect call 11 is the level-3 GUESS expansion in that branch."
+          },
+          {
+            "file": "arch/x86/mm/shadow/guest_4.c",
+            "line": 1,
+            "detail": "The four-level wrapper specializes multi.c with GUEST_PAGING_LEVELS set to 4."
+          },
+          {
+            "file": "arch/x86/mm/shadow/types.h",
+            "line": 231,
+            "detail": "The function identifier expands through INTERNAL_NAME using GUEST_PAGING_LEVELS."
+          },
+          {
+            "file": "arch/x86/mm/shadow/private.h",
+            "line": 141,
+            "detail": "The naming macros append __guest_ and the configured level."
+          },
+          {
+            "file": "arch/x86/mm/shadow/multi.c",
+            "line": 4134,
+            "detail": "The specialized table initializes guess_wrmap with the renamed static function."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-07",
+        "direction": "llm_only",
+        "candidate": "spinlock_profile_printall",
+        "site": "common/keyhandler.c:471",
+        "caller": "run_all_nonirq_keyhandlers",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0410.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0410-qwen.txt",
+        "reason": "The recorded build leaves CONFIG_DEBUG_LOCK_PROFILE undefined. This excludes both the diagnostic 'l' initializer and the function definition, so neither the initial key table nor a later registration can supply the candidate's address.",
+        "evidence": [
+          {
+            "file": ".config",
+            "line": 111,
+            "detail": "CONFIG_EXPERT is disabled."
+          },
+          {
+            "file": ".config",
+            "line": 118,
+            "detail": "CONFIG_DEBUG is disabled."
+          },
+          {
+            "file": "Kconfig.debug",
+            "line": 14,
+            "detail": "The DEBUG or EXPERT conditional encloses the DEBUG_LOCK_PROFILE option at line 48."
+          },
+          {
+            "file": "common/keyhandler.c",
+            "line": 68,
+            "detail": "The lock-profile key-table initializer at line 69 requires CONFIG_DEBUG_LOCK_PROFILE."
+          },
+          {
+            "file": "common/spinlock.c",
+            "line": 494,
+            "detail": "The same guard encloses the definition of spinlock_profile_printall at line 547."
+          },
+          {
+            "file": "common/keyhandler.c",
+            "line": 471,
+            "detail": "Indirect call 1 invokes the selected entry's fn after the diagnostic and IRQ-context checks."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-08",
+        "direction": "kallgraph_only",
+        "candidate": "sh_guess_wrmap__guest_2",
+        "site": "arch/x86/mm/shadow/common.c:1916",
+        "caller": "sh_remove_write_access",
+        "ordinal": 5,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0148.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0148-qwen.txt",
+        "reason": "The candidate is stored in the two-level shadow paging table, whose guest_levels field is 2. The specified level-2 GUESS expansion requires that same paging-mode object's guest_levels field to be 3, so the two-level table cannot supply the callee.",
+        "evidence": [
+          {
+            "file": "arch/x86/mm/shadow/guest_2.c",
+            "line": 1,
+            "detail": "The two-level wrapper specializes multi.c with GUEST_PAGING_LEVELS set to 2."
+          },
+          {
+            "file": "arch/x86/mm/shadow/multi.c",
+            "line": 4131,
+            "detail": "The table sets guest_levels from the same specialization that initializes guess_wrmap at line 4134."
+          },
+          {
+            "file": "arch/x86/mm/shadow/types.h",
+            "line": 231,
+            "detail": "The two-level specialization binds the initializer to sh_guess_wrmap__guest_2."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 2405,
+            "detail": "The 32-bit PAE shadow path installs the three-level table."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1884,
+            "detail": "GUESS loads the callback from the current paging-mode object."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1910,
+            "detail": "The enclosing branch requires three guest paging levels."
+          },
+          {
+            "file": "arch/x86/mm/shadow/common.c",
+            "line": 1916,
+            "detail": "Indirect call 5 is the level-2 GUESS expansion in that branch."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-09",
+        "direction": "kallgraph_only",
+        "candidate": "hvmemul_read_msr",
+        "site": "arch/x86/x86_emulate/0f01.c:107",
+        "caller": "x86emul_0f01",
+        "ordinal": 7,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/xen/site-0006.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0006-qwen.txt",
+        "reason": "An HVM software-breakpoint monitor response can request emulation of a supplied INVLPGA instruction. That path uses hvm_emulate_ops, whose read_msr field holds hvmemul_read_msr. Once decoding reaches the INVLPGA case, the emulator calls that field to read EFER before it checks SVME or guest privilege.",
+        "evidence": [
+          {
+            "file": "arch/x86/vm_event.c",
+            "line": 285,
+            "detail": "For a software-breakpoint response requesting emulation, Xen records the supplied instruction and emulation flags."
+          },
+          {
+            "file": "arch/x86/hvm/vm_event.c",
+            "line": 86,
+            "detail": "The supplied-instruction flag selects EMUL_KIND_SET_CONTEXT_INSN when the earlier flag cases are clear."
+          },
+          {
+            "file": "arch/x86/hvm/emulate.c",
+            "line": 2794,
+            "detail": "The VM-event path copies the supplied instruction into the emulation buffer and falls through to hvm_emulate_one at line 2801."
+          },
+          {
+            "file": "arch/x86/hvm/emulate.c",
+            "line": 2716,
+            "detail": "hvm_emulate_one passes hvm_emulate_ops to _hvm_emulate_one, which forwards it to x86_emulate at line 2643."
+          },
+          {
+            "file": "arch/x86/hvm/emulate.c",
+            "line": 2573,
+            "detail": "The operations table initializes read_msr with the address of hvmemul_read_msr."
+          },
+          {
+            "file": "arch/x86/x86_emulate/x86_emulate.c",
+            "line": 2863,
+            "detail": "The 0F 01 opcode dispatch forwards the same ops pointer to x86emul_0f01."
+          },
+          {
+            "file": "arch/x86/x86_emulate/0f01.c",
+            "line": 107,
+            "detail": "Indirect call 7 invokes the populated read_msr field in the INVLPGA case."
+          }
+        ]
+      },
+      {
+        "case_id": "xen-10",
+        "direction": "kallgraph_only",
+        "candidate": "iommu_msi_mask",
+        "site": "arch/x86/irq.c:1733",
+        "caller": "__pirq_guest_unbind",
+        "ordinal": 2,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/xen/site-0387.c.txt",
+        "qwen_answer": "disagreement-review/xen/site-0387-qwen.txt",
+        "reason": "The candidate is the disable callback for the AMD IOMMU's non-maskable MSI controller. Xen installs that controller on a newly allocated IRQ during host initialization and claims it with a host IRQ action. Guest binding returns EBUSY for a descriptor with a host action, and the specified unbind call requires a guest action for the last bound guest.",
+        "evidence": [
+          {
+            "file": "drivers/passthrough/amd/iommu_init.c",
+            "line": 457,
+            "detail": "The AMD IOMMU MSI controller initializes its disable field with iommu_msi_mask."
+          },
+          {
+            "file": "drivers/passthrough/amd/iommu_init.c",
+            "line": 744,
+            "detail": "IOMMU initialization allocates a new dynamic IRQ with guest access grants disabled."
+          },
+          {
+            "file": "drivers/passthrough/amd/iommu_init.c",
+            "line": 791,
+            "detail": "The non-maskable MSI path selects iommu_msi_type, installs it through __setup_msi_irq, and requests the host amd_iommu action. A setup failure destroys the IRQ."
+          },
+          {
+            "file": "arch/x86/msi.c",
+            "line": 535,
+            "detail": "__setup_msi_irq assigns the selected controller to desc->handler."
+          },
+          {
+            "file": "arch/x86/irq.c",
+            "line": 1040,
+            "detail": "Host IRQ setup fills desc->action without setting IRQ_GUEST."
+          },
+          {
+            "file": "arch/x86/irq.c",
+            "line": 1565,
+            "detail": "Guest binding rejects an occupied descriptor when guest_action returns NULL."
+          },
+          {
+            "file": "arch/x86/irq.c",
+            "line": 1069,
+            "detail": "guest_action returns an action only when the descriptor carries IRQ_GUEST."
+          },
+          {
+            "file": "arch/x86/irq.c",
+            "line": 1684,
+            "detail": "The unbind function exits before dispatch when there is no guest action."
+          },
+          {
+            "file": "arch/x86/irq.c",
+            "line": 1733,
+            "detail": "Indirect call 2 invokes disable after removal of the last bound guest."
+          }
+        ]
+      }
+    ],
+    "qemu": [
+      {
+        "case_id": "qemu-01",
+        "direction": "kallgraph_only",
+        "candidate": "qemu_spin_unlock",
+        "site": "qemu/include/qemu/lockable.h:100",
+        "caller": "qemu_lockable_unlock",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/qemu/site-0345.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-0345-qwen.txt",
+        "reason": "The call in the progress-meter module is reached only through cleanup of its four local lock guards. Each guard wraps a QemuMutex, so every wrapper reaching this call has qemu_mutex_unlock in its unlock field.",
+        "evidence": [
+          {
+            "file": "block/progress_meter.c",
+            "line": 44,
+            "detail": "All four guards in this translation unit use &pm->lock, at lines 44, 52, 58, and 64."
+          },
+          {
+            "file": "include/qemu/progress_meter.h",
+            "line": 43,
+            "detail": "ProgressMeter.lock is a QemuMutex."
+          },
+          {
+            "file": "include/qemu/lockable.h",
+            "line": 72,
+            "detail": "The QemuMutex pointer selects the mutex wrapper. The initializer at line 54 sets its unlock field to qemu_mutex_unlock."
+          },
+          {
+            "file": "include/qemu/lockable.h",
+            "line": 116,
+            "detail": "The guard cleanup passes the saved wrapper through qemu_lockable_auto_unlock to the call at line 100. The module emits this call in a translation-unit-local function."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-02",
+        "direction": "kallgraph_only",
+        "candidate": "ipmi_bt_ioport_write",
+        "site": "../qemu/softmmu/memory.c:493",
+        "caller": "memory_region_write_accessor",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-2153.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-2153-qwen.txt",
+        "reason": "A byte write to the mapped port of a realized isa-ipmi-bt device with a BMC reaches the BT memory region. Its ops table supplies ipmi_bt_ioport_write, so dispatch selects memory_region_write_accessor and invokes that function at line 493.",
+        "evidence": [
+          {
+            "file": "runs/whole-qemu-f_vmwtth/compile_commands.json",
+            "line": 35707,
+            "detail": "The build compiles ipmi_bt.c and has a separate isa_ipmi_bt.c entry at line 35959."
+          },
+          {
+            "file": "hw/ipmi/isa_ipmi_bt.c",
+            "line": 104,
+            "detail": "Successful realization registers the initialized BT region at its ISA I/O port."
+          },
+          {
+            "file": "hw/ipmi/ipmi_bt.c",
+            "line": 299,
+            "detail": "The BT ops table initializes .write with the address of the local ipmi_bt_ioport_write function."
+          },
+          {
+            "file": "hw/ipmi/ipmi_bt.c",
+            "line": 366,
+            "detail": "The BT initializer passes that table to memory_region_init_io for the same region."
+          },
+          {
+            "file": "softmmu/memory.c",
+            "line": 1528,
+            "detail": "memory_region_init_io stores the supplied table in mr->ops."
+          },
+          {
+            "file": "softmmu/memory.c",
+            "line": 1504,
+            "detail": "For a valid write that reaches this branch, the nonnull .write field selects memory_region_write_accessor and passes the same region to it."
+          },
+          {
+            "file": "softmmu/memory.c",
+            "line": 493,
+            "detail": "The accessor invokes mr->ops->write."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-03",
+        "direction": "llm_only",
+        "candidate": "cpu_update_state",
+        "site": "../qemu/softmmu/runstate.c:337",
+        "caller": "vm_state_notify",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-2219.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-2219-qwen.txt",
+        "reason": "In the recorded x86-64 build, successful KVM vCPU initialization registers cpu_update_state. Starting or resuming the VM while that registration is active calls vm_state_notify with running true, so the forward traversal invokes the registered callback at line 337.",
+        "evidence": [
+          {
+            "file": "runs/whole-qemu-f_vmwtth/compile_commands.json",
+            "line": 103563,
+            "detail": "The target/i386/kvm/kvm.c compile command uses the x86_64-softmmu target configuration."
+          },
+          {
+            "file": "target/i386/kvm/kvm.c",
+            "line": 2191,
+            "detail": "kvm_arch_init_vcpu passes the address of its local cpu_update_state function and the vCPU environment to the registration API."
+          },
+          {
+            "file": "softmmu/runstate.c",
+            "line": 320,
+            "detail": "The registration wrapper forwards the callback and opaque pointer to the priority registration function."
+          },
+          {
+            "file": "softmmu/runstate.c",
+            "line": 301,
+            "detail": "Priority registration stores the callback in e->cb and inserts the entry into vm_change_state_head."
+          },
+          {
+            "file": "softmmu/cpus.c",
+            "line": 717,
+            "detail": "The transition to RUN_STATE_RUNNING calls vm_state_notify with running set to true."
+          },
+          {
+            "file": "softmmu/runstate.c",
+            "line": 337,
+            "detail": "The running branch calls e->cb for each entry in vm_change_state_head."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-04",
+        "direction": "kallgraph_only",
+        "candidate": "scsi_command_complete",
+        "site": "../qemu/hw/nvme/ctrl.c:2599",
+        "caller": "nvme_dsm_cb",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/qemu/site-1256.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-1256-qwen.txt",
+        "reason": "Every path to this completion call uses the original NVMe DSM control block, whose common.cb is initialized to nvme_misc_cb. Later operations carry that same control block as their opaque value. The SCSI callback is installed on a separate SG_IO request.",
+        "evidence": [
+          {
+            "file": "hw/nvme/ctrl.c",
+            "line": 2614,
+            "detail": "The DSM deallocate path allocates the control block with nvme_misc_cb and passes it to nvme_dsm_cb at line 2633."
+          },
+          {
+            "file": "block/block-backend.c",
+            "line": 2595,
+            "detail": "blk_aio_get forwards the callback and opaque value unchanged to qemu_aio_get."
+          },
+          {
+            "file": "util/aiocb.c",
+            "line": 36,
+            "detail": "qemu_aio_get stores the supplied callback in the new control block's cb field."
+          },
+          {
+            "file": "hw/nvme/ctrl.c",
+            "line": 2594,
+            "detail": "Discard completion receives the same DSM control block as opaque. Metadata completion passes that block back to nvme_dsm_cb directly or via the zero-write callback at line 2546."
+          },
+          {
+            "file": "hw/nvme/ctrl.c",
+            "line": 2599,
+            "detail": "The call reads common.cb from the original DSM control block."
+          },
+          {
+            "file": "hw/scsi/scsi-generic.c",
+            "line": 484,
+            "detail": "The SCSI path supplies scsi_command_complete to execute_command, which forwards it to blk_aio_ioctl for SG_IO at line 143."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-05",
+        "direction": "llm_only",
+        "candidate": "vhost_user_dev_start",
+        "site": "../qemu/hw/virtio/vhost.c:1995",
+        "caller": "vhost_dev_start",
+        "ordinal": 3,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-1510.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-1510-qwen.txt",
+        "reason": "A connected vhost-user-blk device initializes its vhost device with the USER backend, which installs user_ops. When the device starts and the preceding feature, memory, queue, notifier, and ring setup succeeds, the third indirect call invokes user_ops.vhost_dev_start.",
+        "evidence": [
+          {
+            "file": "runs/whole-qemu-f_vmwtth/compile_commands.json",
+            "line": 52755,
+            "detail": "The build compiles vhost-user.c, which defines the USER backend operations table."
+          },
+          {
+            "file": "hw/block/vhost-user-blk.c",
+            "line": 342,
+            "detail": "The connection path initializes s->dev with VHOST_BACKEND_TYPE_USER."
+          },
+          {
+            "file": "hw/virtio/vhost.c",
+            "line": 1409,
+            "detail": "vhost_dev_init forwards the backend type to vhost_set_backend_type."
+          },
+          {
+            "file": "hw/virtio/vhost.c",
+            "line": 252,
+            "detail": "The USER case stores &user_ops in dev->vhost_ops. This assignment is present in the supplied vhost module."
+          },
+          {
+            "file": "hw/virtio/vhost-user.c",
+            "line": 2778,
+            "detail": "user_ops.vhost_dev_start is initialized to the local vhost_user_dev_start function."
+          },
+          {
+            "file": "hw/block/vhost-user-blk.c",
+            "line": 181,
+            "detail": "The start path passes the same s->dev to vhost_dev_start with vrings enabled."
+          },
+          {
+            "file": "hw/virtio/vhost.c",
+            "line": 1995,
+            "detail": "After setup succeeds, the third indirect call invokes the nonnull vhost_dev_start field with started set to true."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-06",
+        "direction": "kallgraph_only",
+        "candidate": "gen_helper_mulps_xmm",
+        "site": "../qemu/target/i386/tcg/emit.c.inc:475",
+        "caller": "gen_fp_sse",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-2307.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-2307-qwen.txt",
+        "reason": "In the recorded x86_64 TCG build, translating a valid legacy MULPS instruction reaches gen_VMUL, which passes gen_helper_mulps_xmm as ps_xmm. With vex_l clear and none of the 66, F2, or F3 prefixes present, gen_fp_sse selects ps_xmm and calls it.",
+        "evidence": [
+          {
+            "file": "target/i386/tcg/decode-new.c.inc",
+            "line": 903,
+            "detail": "The 0F 59 opcode entry binds VMUL and permits the form without a mandatory prefix."
+          },
+          {
+            "file": "target/i386/tcg/decode-new.c.inc",
+            "line": 1845,
+            "detail": "The decoder invokes the selected instruction emitter."
+          },
+          {
+            "file": "target/i386/tcg/translate.c",
+            "line": 3110,
+            "detail": "The translator initializes vex_l to zero for each instruction."
+          },
+          {
+            "file": "target/i386/tcg/emit.c.inc",
+            "line": 493,
+            "detail": "FP_SSE(VMUL, mul) instantiates gen_VMUL."
+          },
+          {
+            "file": "target/i386/tcg/emit.c.inc",
+            "line": 486,
+            "detail": "The macro passes gen_helper_mulps_xmm in the ps_xmm argument slot."
+          },
+          {
+            "file": "target/i386/tcg/emit.c.inc",
+            "line": 470,
+            "detail": "With vex_l clear, ps is ps_xmm. With all three prefix flags clear, fn is ps."
+          },
+          {
+            "file": "target/i386/tcg/emit.c.inc",
+            "line": 475,
+            "detail": "The indirect call invokes the selected fn."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-07",
+        "direction": "llm_only",
+        "candidate": "snapshot_load_job_run",
+        "site": "../qemu/job.c:1121",
+        "caller": "job_co_entry",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-1732.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-1732-qwen.txt",
+        "reason": "A snapshot-load request with a valid, unused job ID creates a job whose driver has run set to snapshot_load_job_run. Starting that job enters job_co_entry with the same Job pointer. If the job proceeds through its initial pause point, the call invokes the stored run callback.",
+        "evidence": [
+          {
+            "file": "migration/savevm.c",
+            "line": 3366,
+            "detail": "The snapshot-load driver initializes its run field to snapshot_load_job_run."
+          },
+          {
+            "file": "migration/savevm.c",
+            "line": 3412,
+            "detail": "qmp_snapshot_load passes the snapshot-load driver to job_create."
+          },
+          {
+            "file": "job.c",
+            "line": 411,
+            "detail": "job_create stores the supplied driver in job->driver."
+          },
+          {
+            "file": "migration/savevm.c",
+            "line": 3423,
+            "detail": "After successful creation, qmp_snapshot_load starts the embedded Job."
+          },
+          {
+            "file": "job.c",
+            "line": 1137,
+            "detail": "job_start creates the job_co_entry coroutine with that Job as its argument and enters it at line 1143."
+          },
+          {
+            "file": "job.c",
+            "line": 1121,
+            "detail": "The coroutine invokes job->driver->run after the initial pause point."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-08",
+        "direction": "llm_only",
+        "candidate": "set_ics",
+        "site": "../qemu/hw/net/e1000.c:1285",
+        "caller": "e1000_mmio_write",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-1200.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-1200-qwen.txt",
+        "reason": "A four-byte write to offset 0xC8 in the mapped E1000 MMIO region computes the ICS index, 50. The write table holds set_ics at that index, and the ICS access entry defaults to zero, so the dispatch passes the compatibility check.",
+        "evidence": [
+          {
+            "file": "hw/net/e1000x_regs.h",
+            "line": 135,
+            "detail": "E1000_ICS is the register offset 0xC8."
+          },
+          {
+            "file": "hw/net/e1000_common.h",
+            "line": 33,
+            "detail": "The defreg macro defines ICS as E1000_ICS shifted right by two."
+          },
+          {
+            "file": "hw/net/e1000.c",
+            "line": 1196,
+            "detail": "The write table initializes the ICS slot to set_ics."
+          },
+          {
+            "file": "hw/net/e1000.c",
+            "line": 1225,
+            "detail": "The access table has no initializer for ICS, so that entry is zero."
+          },
+          {
+            "file": "hw/net/e1000.c",
+            "line": 1276,
+            "detail": "The index calculation selects ICS for offset 0xC8, and the following checks accept its populated, ungated slot."
+          },
+          {
+            "file": "hw/net/e1000.c",
+            "line": 1285,
+            "detail": "The call invokes the selected write-table entry."
+          },
+          {
+            "file": "hw/net/e1000.c",
+            "line": 1325,
+            "detail": "The E1000 MMIO operations bind writes to e1000_mmio_write."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-09",
+        "direction": "llm_only",
+        "candidate": "monitor_readline_printf",
+        "site": "../qemu/util/readline.c:37",
+        "caller": "readline_show_prompt",
+        "ordinal": 1,
+        "verdict": "feasible",
+        "fragment": "disagreement-review/qemu/site-2545.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-2545-qwen.txt",
+        "reason": "Successful interactive HMP initialization passes monitor_readline_printf to readline_init, which stores it in the returned state's printf_func. When the monitor opens with input active and resumes, it shows the prompt using that same state.",
+        "evidence": [
+          {
+            "file": "monitor/monitor.c",
+            "line": 753,
+            "detail": "The HMP setup path requests readline support."
+          },
+          {
+            "file": "monitor/hmp.c",
+            "line": 1488,
+            "detail": "The readline-enabled branch passes monitor_readline_printf to readline_init and saves the returned state in mon->rs."
+          },
+          {
+            "file": "util/readline.c",
+            "line": 552,
+            "detail": "readline_init stores the supplied callback in rs->printf_func."
+          },
+          {
+            "file": "monitor/hmp.c",
+            "line": 1429,
+            "detail": "The character-device open handler sets reset_seen and resumes the monitor when it is not muxed out."
+          },
+          {
+            "file": "monitor/monitor.c",
+            "line": 583,
+            "detail": "When the suspend count reaches zero, monitor_resume schedules monitor_accept_input."
+          },
+          {
+            "file": "monitor/monitor.c",
+            "line": 560,
+            "detail": "monitor_accept_input passes the same HMP readline state to readline_show_prompt."
+          },
+          {
+            "file": "util/readline.c",
+            "line": 37,
+            "detail": "readline_show_prompt invokes rs->printf_func."
+          }
+        ]
+      },
+      {
+        "case_id": "qemu-10",
+        "direction": "kallgraph_only",
+        "candidate": "e1000e_qdev_reset_hold",
+        "site": "../qemu/hw/input/ps2.c:1059",
+        "caller": "ps2_kbd_reset_hold",
+        "ordinal": 1,
+        "verdict": "infeasible",
+        "fragment": "disagreement-review/qemu/site-1061.c.txt",
+        "qwen_answer": "disagreement-review/qemu/site-1061-qwen.txt",
+        "reason": "The PS/2 keyboard class saves its inherited hold callback, ps2_reset_hold, in parent_phases.hold before installing ps2_kbd_reset_hold as its own hold callback. The call reads that saved PS/2 field. e1000e_qdev_reset_hold is installed on the separate E1000E PCI class, which is outside the PS/2 keyboard's inheritance chain.",
+        "evidence": [
+          {
+            "file": "hw/input/ps2.c",
+            "line": 1271,
+            "detail": "The PS/2 keyboard inherits from TYPE_PS2_DEVICE."
+          },
+          {
+            "file": "hw/input/ps2.c",
+            "line": 1307,
+            "detail": "The PS/2 parent class installs ps2_reset_hold as its hold callback."
+          },
+          {
+            "file": "hw/input/ps2.c",
+            "line": 1264,
+            "detail": "The keyboard class passes its parent_phases field as the destination for the inherited callbacks."
+          },
+          {
+            "file": "hw/core/resettable.c",
+            "line": 277,
+            "detail": "The helper copies the inherited phases before replacing the current class's hold callback."
+          },
+          {
+            "file": "hw/input/ps2.c",
+            "line": 1059,
+            "detail": "The indirect call reads the saved hold callback from the PS/2 class."
+          },
+          {
+            "file": "hw/net/e1000e.c",
+            "line": 693,
+            "detail": "E1000E class initialization installs e1000e_qdev_reset_hold on its own resettable interface."
+          },
+          {
+            "file": "hw/net/e1000e.c",
+            "line": 723,
+            "detail": "The E1000E type inherits from TYPE_PCI_DEVICE."
+          }
+        ]
+      }
+    ]
+  },
+  "qwen_model": "qwen3.8:27b",
+  "review_model": "GPT-6.2 Sol"
+}

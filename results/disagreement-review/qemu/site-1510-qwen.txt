@@ -1,0 +1,7 @@
+{
+  "reason": "The indirect call invokes `hdev->vhost_ops->vhost_dev_start`. The `vhost_ops` pointer is assigned in `vhost_set_backend_type` to `&user_ops` or `&vdpa_ops` (kernel_ops lacks this field). The supplied code defines `vhost_user_dev_start` (assigned in `user_ops`) and `vhost_vdpa_dev_start` (assigned in `vdpa_ops`). No other assignments to `vhost_dev_start` are present in the provided excerpts.",
+  "targets": [
+    "vhost_user_dev_start",
+    "vhost_vdpa_dev_start"
+  ]
+}

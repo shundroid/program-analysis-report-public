@@ -1,0 +1,6 @@
+{
+  "reason": "The call site invokes `ps2dc->parent_phases.hold`. In `ps2_kbd_class_init`, `resettable_class_set_parent_phases` is called with `ps2_kbd_reset_hold` as the hold argument, which assigns this function pointer to `ps2dc->parent_phases.hold`. No other code in the provided excerpt modifies this specific field for the PS2 keyboard class.",
+  "targets": [
+    "ps2_kbd_reset_hold"
+  ]
+}

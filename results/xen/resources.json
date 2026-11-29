@@ -1,0 +1,22 @@
+{
+  "standard": {
+    "cpu_hours": 0.031075000000000002,
+    "wall_seconds": 33.09,
+    "peak_rss_kib": 3016320
+  },
+  "witness": {
+    "cpu_hours": 0.032730555555555554,
+    "wall_seconds": 35.21,
+    "peak_rss_kib": 3533324
+  },
+  "decompose": {
+    "cpu_hours": 0.012744444444444445,
+    "wall_seconds": 45.91,
+    "peak_rss_kib": 789880
+  },
+  "llm": {
+    "cpu_hours": 0.004294832499999999,
+    "wall_seconds": 2929.517286896007,
+    "peak_rss_kib": 122932
+  }
+}

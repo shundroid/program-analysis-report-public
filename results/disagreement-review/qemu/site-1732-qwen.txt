@@ -1,0 +1,12 @@
+```json
+{
+  "reason": "The indirect call invokes job->driver->run, which is set from the driver argument in job_create. The supplied code shows job_create calls passing &blockdev_amend_job_driver, &blockdev_create_job_driver, &snapshot_load_job_driver, &snapshot_save_job_driver, and &snapshot_delete_job_driver. These drivers define run as blockdev_amend_run, blockdev_create_run, snapshot_load_job_run, snapshot_save_job_run, and snapshot_delete_job_run respectively.",
+  "targets": [
+    "blockdev_amend_run",
+    "blockdev_create_run",
+    "snapshot_load_job_run",
+    "snapshot_save_job_run",
+    "snapshot_delete_job_run"
+  ]
+}
+```

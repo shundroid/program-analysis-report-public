@@ -1,0 +1,86 @@
+{
+  "libevent": {
+    "whole_build": 31690,
+    "files": 54,
+    "compilation_commands": 19,
+    "sites": 81,
+    "include_median": 10773,
+    "include_min": 3518,
+    "include_max": 13204,
+    "fragment_median": 318,
+    "fragment_min": 6,
+    "fragment_max": 1418,
+    "median_fraction": 0.029518240044555832,
+    "smaller": 81,
+    "include_distribution": {
+      "q1": 6948,
+      "q2": 10773,
+      "q3": 11497,
+      "q4": 13204,
+      "average": 9659.765432098766
+    },
+    "fragment_distribution": {
+      "q1": 156,
+      "q2": 318,
+      "q3": 492,
+      "q4": 1418,
+      "average": 352.34567901234567
+    }
+  },
+  "xen": {
+    "whole_build": 354864,
+    "files": 863,
+    "compilation_commands": 381,
+    "sites": 811,
+    "include_median": 44239,
+    "include_min": 941,
+    "include_max": 65336,
+    "fragment_median": 550,
+    "fragment_min": 18,
+    "fragment_max": 9176,
+    "median_fraction": 0.018085311715884966,
+    "smaller": 811,
+    "include_distribution": {
+      "q1": 27688,
+      "q2": 44239,
+      "q3": 48362,
+      "q4": 65336,
+      "average": 38801.88532675709
+    },
+    "fragment_distribution": {
+      "q1": 217,
+      "q2": 550,
+      "q3": 3129,
+      "q4": 9176,
+      "average": 2444.9149198520345
+    }
+  },
+  "qemu": {
+    "whole_build": 1202102,
+    "files": 2770,
+    "compilation_commands": 1332,
+    "sites": 2587,
+    "include_median": 56284,
+    "include_min": 2915,
+    "include_max": 88139,
+    "fragment_median": 264,
+    "fragment_min": 2,
+    "fragment_max": 55405,
+    "median_fraction": 0.00526408528258667,
+    "smaller": 2575,
+    "include_distribution": {
+      "q1": 43515,
+      "q2": 56284,
+      "q3": 66535,
+      "q4": 88139,
+      "average": 54514.79976807113
+    },
+    "fragment_distribution": {
+      "q1": 98,
+      "q2": 264,
+      "q3": 662,
+      "q4": 55405,
+      "average": 1028.7220718979513
+    }
+  }
+}

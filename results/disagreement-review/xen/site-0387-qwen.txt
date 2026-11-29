@@ -1,0 +1,4 @@
+{
+"reason": "The indirect call invokes `desc->handler->disable`. The `handler` pointer is assigned to `&no_irq_type` in `init_one_irq_desc` and `destroy_irq`, and to `&ioapic_level_type`, `&ioapic_edge_type`, `&i8259A_irq_type`, `&lapic_irq_type`, `&hpet_msi_type`, `&pci_msi_maskable`, `&pci_msi_nonmaskable`, `&iommu_msi_type`, `&iommu_maskable_msi_type`, `&iommu_x2apic_type`, and `&dma_msi_type` in various setup functions. The specific `disable` function pointers for these controllers are not defined in the provided code excerpt, so the target function names cannot be determined.",
+"targets": []
+}

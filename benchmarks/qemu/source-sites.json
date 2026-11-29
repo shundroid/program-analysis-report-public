@@ -1,0 +1,12 @@
+[
+  {"file":"hw/9pfs/9p.c","function":"v9fs_walk","expansion_line":1850,"column":5,
+   "calls":[[1,1856,"lstat"],[2,1870,"name_to_path"],[3,1881,"lstat"]]},
+  {"file":"hw/9pfs/codir.c","function":"v9fs_co_mkdir","expansion_line":292,"column":5,
+   "calls":[[1,294,"mkdir"],[2,301,"lstat"]]},
+  {"file":"hw/9pfs/cofile.c","function":"v9fs_co_open2","expansion_line":152,"column":5,
+   "calls":[[1,154,"open2"],[2,162,"lstat"],[3,165,"close"],[4,170,"close"]]},
+  {"file":"hw/9pfs/cofs.c","function":"v9fs_co_mknod","expansion_line":205,"column":5,
+   "calls":[[1,207,"mknod"],[2,214,"lstat"]]},
+  {"file":"hw/9pfs/cofs.c","function":"v9fs_co_symlink","expansion_line":326,"column":5,
+   "calls":[[1,328,"symlink"],[2,336,"lstat"]]}
+]

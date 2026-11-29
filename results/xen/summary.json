@@ -1,0 +1,108 @@
+{
+  "baseline": {
+    "benchmark": "xen",
+    "modules": 381,
+    "kallgraph": {
+      "icalls": 811,
+      "with_target": 658,
+      "with_target_pct": 81.134401972873,
+      "target_edges": 2397,
+      "q1": 1,
+      "q2": 2,
+      "q3": 3,
+      "q4": 47,
+      "average": 2.9556103575832307
+    },
+    "kallgraph_names": {
+      "icalls": 811,
+      "with_target": 658,
+      "with_target_pct": 81.134401972873,
+      "target_edges": 2112,
+      "q1": 1,
+      "q2": 2,
+      "q3": 3,
+      "q4": 46,
+      "average": 2.6041923551171395
+    },
+    "resources": {
+      "cpu_hours": 0.031075000000000002,
+      "wall_seconds": 33.09,
+      "peak_rss_kib": 3016320
+    }
+  },
+  "witness_names": {
+    "icalls": 811,
+    "with_target": 656,
+    "with_target_pct": 80.8877928483354,
+    "target_edges": 2094,
+    "q1": 1,
+    "q2": 2,
+    "q3": 3,
+    "q4": 46,
+    "average": 2.5819975339087544
+  },
+  "witness_names_on_answered_sites": {
+    "icalls": 804,
+    "with_target": 649,
+    "with_target_pct": 80.72139303482587,
+    "target_edges": 2046,
+    "q1": 1,
+    "q2": 2,
+    "q3": 3,
+    "q4": 46,
+    "average": 2.544776119402985
+  },
+  "graph_comparison": {
+    "standard_only": 2,
+    "witness_only": 0
+  },
+  "llm_answered": {
+    "icalls": 804,
+    "with_target": 546,
+    "with_target_pct": 67.91044776119404,
+    "target_edges": 1462,
+    "q1": 0,
+    "q2": 1,
+    "q3": 2,
+    "q4": 47,
+    "average": 1.818407960199005
+  },
+  "llm_statuses": {
+    "answered": 804,
+    "invalid_answer": 7
+  },
+  "llm_with_target_over_all_pct": 67.32429099876695,
+  "resources": {
+    "standard": {
+      "cpu_hours": 0.031075000000000002,
+      "wall_seconds": 33.09,
+      "peak_rss_kib": 3016320
+    },
+    "witness": {
+      "cpu_hours": 0.032730555555555554,
+      "wall_seconds": 35.21,
+      "peak_rss_kib": 3533324
+    },
+    "decompose": {
+      "cpu_hours": 0.012744444444444445,
+      "wall_seconds": 45.91,
+      "peak_rss_kib": 789880
+    },
+    "llm": {
+      "cpu_hours": 0.004294832499999999,
+      "wall_seconds": 2929.517286896007,
+      "peak_rss_kib": 122932
+    }
+  },
+  "llm_delivered": {
+    "icalls": 811,
+    "with_target": 546,
+    "with_target_pct": 67.32429099876695,
+    "target_edges": 1462,
+    "q1": 0,
+    "q2": 1,
+    "q3": 2,
+    "q4": 47,
+    "average": 1.8027127003699137
+  }
+}

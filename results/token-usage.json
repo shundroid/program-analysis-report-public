@@ -1,0 +1,20 @@
+{
+  "libevent": {
+    "prompt_tokens": 309104,
+    "completion_tokens": 9576,
+    "total_tokens": 318680,
+    "responses_with_usage": 81
+  },
+  "xen": {
+    "prompt_tokens": 28509005,
+    "completion_tokens": 111715,
+    "total_tokens": 28620720,
+    "responses_with_usage": 811
+  },
+  "qemu": {
+    "prompt_tokens": 22289736,
+    "completion_tokens": 338189,
+    "total_tokens": 22627925,
+    "responses_with_usage": 2575
+  }
+}

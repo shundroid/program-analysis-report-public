@@ -1,0 +1,119 @@
+{
+  "baseline": {
+    "benchmark": "qemu",
+    "modules": 1333,
+    "kallgraph": {
+      "icalls": 2587,
+      "with_target": 2200,
+      "with_target_pct": 85.04058755315037,
+      "target_edges": 22722,
+      "q1": 1,
+      "q2": 2,
+      "q3": 3,
+      "q4": 470,
+      "average": 8.783146501739466
+    },
+    "kallgraph_names": {
+      "icalls": 2587,
+      "with_target": 2200,
+      "with_target_pct": 85.04058755315037,
+      "target_edges": 15614,
+      "q1": 1,
+      "q2": 2,
+      "q3": 3,
+      "q4": 443,
+      "average": 6.035562427522226
+    },
+    "resources": {
+      "cpu_hours": 0.06076388888888889,
+      "wall_seconds": 69.83,
+      "peak_rss_kib": 8263812
+    }
+  },
+  "witness_names": {
+    "icalls": 2587,
+    "with_target": 2201,
+    "with_target_pct": 85.07924236567453,
+    "target_edges": 15651,
+    "q1": 1,
+    "q2": 2,
+    "q3": 3,
+    "q4": 443,
+    "average": 6.049864708156165
+  },
+  "witness_names_on_answered_sites": {
+    "icalls": 2530,
+    "with_target": 2146,
+    "with_target_pct": 84.82213438735178,
+    "target_edges": 10063,
+    "q1": 1,
+    "q2": 2,
+    "q3": 3,
+    "q4": 304,
+    "average": 3.977470355731225
+  },
+  "graph_comparison": {
+    "standard_only": 2,
+    "witness_only": 3
+  },
+  "llm_answered": {
+    "icalls": 2530,
+    "with_target": 1888,
+    "with_target_pct": 74.62450592885375,
+    "target_edges": 5980,
+    "q1": 0,
+    "q2": 1,
+    "q3": 2,
+    "q4": 42,
+    "average": 2.3636363636363638
+  },
+  "llm_statuses": {
+    "answered": 2530,
+    "invalid_answer": 45,
+    "context_limit": 12
+  },
+  "llm_with_target_over_all_pct": 72.98028604561267,
+  "resources": {
+    "standard": {
+      "cpu_hours": 0.06076388888888889,
+      "wall_seconds": 69.83,
+      "peak_rss_kib": 8263812
+    },
+    "witness": {
+      "cpu_hours": 0.06439722222222223,
+      "wall_seconds": 77.51,
+      "peak_rss_kib": 8315824
+    },
+    "decompose": {
+      "cpu_hours": 0.1523611111111111,
+      "wall_seconds": 548.77,
+      "peak_rss_kib": 3100560
+    },
+    "decompose_main": {
+      "cpu_hours": 0.1091111111111111,
+      "wall_seconds": 393.03,
+      "peak_rss_kib": 3100560
+    },
+    "decompose_macro_sites": {
+      "cpu_hours": 0.043250000000000004,
+      "wall_seconds": 155.74,
+      "peak_rss_kib": 457200
+    },
+    "llm": {
+      "cpu_hours": 0.016541088333333336,
+      "wall_seconds": 2740.367974983994,
+      "peak_rss_kib": 404200
+    }
+  },
+  "llm_delivered": {
+    "icalls": 2587,
+    "with_target": 1888,
+    "with_target_pct": 72.98028604561267,
+    "target_edges": 5980,
+    "q1": 0,
+    "q2": 1,
+    "q3": 2,
+    "q4": 42,
+    "average": 2.3115577889447234
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "reason": "The indirect call invokes `evsel->add`, where `evsel` is `base->evsel`. In `event_base_new_with_config`, `base->evsel` is assigned from the `eventops` array, which includes `&epollops` and `&pollops` (among others not shown). The `add` field for `epollops` is `epoll_nochangelist_add`, and for `pollops` is `poll_add`. No code path in the excerpt assigns `event_changelist_add_` to `base->evsel->add`.",
+  "targets": [
+    "epoll_nochangelist_add",
+    "poll_add"
+  ]
+}

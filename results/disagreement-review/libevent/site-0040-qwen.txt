@@ -1,0 +1,4 @@
+{
+  "reason": "The indirect call invokes `evcb_evfinalize`, which is assigned in `event_finalize_nolock_` from the parameter `cb`. The supplied code does not show any callers of `event_finalize_nolock_` or `event_finalize_impl_` that pass a specific function pointer to this parameter. Therefore, no specific function defined in the provided build can be confirmed as a target.",
+  "targets": []
+}

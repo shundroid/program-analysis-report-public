@@ -1,0 +1,4 @@
+{
+  "reason": "The indirect call invokes `mr->ops->write`. The provided code shows `memory_region_init_io` assigning `mr->ops` to various static `MemoryRegionOps` structures (e.g., `acpi_pm_evt_ops`, `serial_io_ops`) or `NULL` (defaulting to `unassigned_mem_ops`). However, the specific `MemoryRegion` instance `mr` at the call site is not identified, nor is the execution path linking a specific initialization to this call. Without knowing which device or region is active, the target cannot be determined from the supplied excerpt.",
+  "targets": []
+}

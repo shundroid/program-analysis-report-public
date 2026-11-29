@@ -1,0 +1,43 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c48261f..4fd5314 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,8 +1,6 @@
+ cmake_minimum_required(VERSION 3.5.1)
+ project(KallGraph)
+ 
+-set(ENV{LLVM_DIR} /path/to/llvm-14.0.6.build/lib/cmake)
+-set(ENV{SVF_DIR} /path/to/KallGraph/SVF-2.5)
+ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+ 
+ if (DEFINED ENV{LLVM_DIR})
+diff --git a/SVF-2.5/CMakeLists.txt b/SVF-2.5/CMakeLists.txt
+index ebbe4bc..e113249 100644
+--- a/SVF-2.5/CMakeLists.txt
++++ b/SVF-2.5/CMakeLists.txt
+@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.13.4)
+ 
+ project("SVF")
+ 
+-set(ENV{LLVM_DIR} /path/to/llvm-14.0.6.build/lib/cmake)
+ 
+ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/config.in ${CMAKE_CURRENT_SOURCE_DIR}/include/Util/config.h @ONLY)
+ 
+@@ -21,7 +20,7 @@ if(NOT COMMAND add_llvm_library)
+         # add -std=gnu++14
+         set(CMAKE_CXX_EXTENSIONS ON)
+ 
+-        set(COMMON_FLAGS "-fPIC -Werror -Wall")
++        set(COMMON_FLAGS "-fPIC -Wall")
+ 
+         if(CMAKE_BUILD_TYPE MATCHES "Debug")
+             set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_FLAGS} -O0 -fno-rtti")
+@@ -58,7 +57,7 @@ endif()
+ if (DEFINED Z3_DIR)
+     set(ENV{Z3_DIR} "${Z3_DIR}")
+ endif()
+-find_library(Z3_LIBRARIES NAMES libz3.a
++find_library(Z3_LIBRARIES NAMES libz3.a libz3.so
+                           HINTS $ENV{Z3_DIR}
+                           PATH_SUFFIXES lib bin)
+ find_path(Z3_INCLUDES NAMES z3++.h

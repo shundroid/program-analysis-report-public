@@ -1,0 +1,4 @@
+{
+  "reason": "The indirect call invokes `x->unlock`, a function pointer in `QemuLockable`. The supplied code shows `QEMU_LOCK_GUARD` usage but omits the macro definition and the specific initializers for the `unlock` field (e.g., `qemu_mutex_unlock`, `qemu_co_mutex_unlock`). Without these initializers, the specific target functions cannot be identified from the provided excerpt.",
+  "targets": []
+}

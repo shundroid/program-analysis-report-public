@@ -1,0 +1,6 @@
+{
+  "reason": "The call invokes `evsel->del`, where `evsel` is `base->evsel`. In `event_reinit`, `base->evsel` is temporarily set to `&nil_eventop` before calling `event_del_nolock_`, which leads to `evmap_io_del_`. Since `nil_eventop.del` is `nil_backend_del`, this function is a valid target. Other backends like `epoll` are not active at this specific call site because `evsel` is overwritten.",
+  "targets": [
+    "nil_backend_del"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "standard": {
+    "cpu_hours": 0.0005527777777777778,
+    "wall_seconds": 0.64,
+    "peak_rss_kib": 133212
+  },
+  "witness": {
+    "cpu_hours": 0.0005722222222222222,
+    "wall_seconds": 0.74,
+    "peak_rss_kib": 223780
+  },
+  "decompose": {
+    "cpu_hours": 0.00025277777777777777,
+    "wall_seconds": 0.92,
+    "peak_rss_kib": 168100
+  },
+  "llm_wall_seconds": 160.07652009098092,
+  "llm": {
+    "cpu_hours": 1.9280833333333334e-05,
+    "wall_seconds": 253.90781472896924,
+    "peak_rss_kib": 30316
+  }
+}

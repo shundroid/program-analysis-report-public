@@ -1,0 +1,3216 @@
+/* File: arch/x86/acpi/boot.c, starting at line 49 */
+bool __initdata acpi_ioapic;
+
+/* File: arch/x86/apic.c, starting at line 79 */
+u8 __read_mostly apic_verbosity;
+bool __read_mostly x2apic_enabled;
+
+/* File: arch/x86/e820.c, starting at line 37 */
+struct e820map e820;
+struct e820map __initdata e820_raw;
+
+/* File: arch/x86/genapic/probe.c, starting at line 19 */
+struct genapic __read_mostly genapic;
+
+/* File: arch/x86/hpet.c, starting at line 55 */
+int8_t __initdata opt_hpet_legacy_replacement = -1;
+u8 __initdata hpet_blockid;
+static void cf_check hpet_msi_mask(struct irq_desc *desc)
+{
+}
+#define hpet_msi_shutdown hpet_msi_mask
+static hw_irq_controller hpet_msi_type = {
+    .typename   = "HPET-MSI",
+    .startup    = hpet_msi_startup,
+    .shutdown   = hpet_msi_shutdown,
+    .enable	    = hpet_msi_unmask,
+    .disable    = hpet_msi_mask,
+    .ack        = hpet_msi_ack,
+    .set_affinity   = hpet_msi_set_affinity,
+};
+static int __init hpet_setup_msi_irq(struct hpet_event_channel *ch)
+{
+    int ret;
+    u32 cfg = hpet_read32(HPET_Tn_CFG(ch->idx));
+    irq_desc_t *desc = irq_to_desc(ch->msi.irq);
+    if ( iommu_intremap )
+    {
+        ch->msi.hpet_id = hpet_blockid;
+        ret = iommu_setup_hpet_msi(&ch->msi);
+        if ( ret )
+            return ret;
+    }
+    cfg &= ~(HPET_TN_LEVEL | HPET_TN_PERIODIC);
+    cfg |= HPET_TN_FSB | HPET_TN_32BIT;
+    hpet_write32(cfg, HPET_Tn_CFG(ch->idx));
+    desc->handler = &hpet_msi_type;
+    ret = request_irq(ch->msi.irq, 0, hpet_interrupt_handler, "HPET", ch);
+    if ( ret >= 0 )
+        ret = __hpet_setup_msi_irq(desc);
+    if ( ret < 0 )
+    {
+        if ( iommu_intremap )
+            iommu_update_ire_from_msi(&ch->msi, NULL);
+        return ret;
+    }
+    return 0;
+}
+static int __init hpet_assign_irq(struct hpet_event_channel *ch)
+{
+    int irq;
+    if ( (irq = create_irq(NUMA_NO_NODE, false)) < 0 )
+        return irq;
+    ch->msi.irq = irq;
+    if ( hpet_setup_msi_irq(ch) )
+    {
+        destroy_irq(irq);
+        return -EINVAL;
+    }
+}
+
+/* File: arch/x86/hvm/vioapic.c, starting at line 169 */
+static int vioapic_hwdom_map_gsi(unsigned int gsi, unsigned int trig,
+                                 unsigned int pol)
+{
+    struct domain *currd = current->domain;
+    struct xen_domctl_bind_pt_irq pt_irq_bind = {
+        .irq_type = PT_IRQ_TYPE_PCI,
+        .machine_irq = gsi,
+    };
+    int ret, pirq = gsi;
+    ASSERT(is_hardware_domain(currd));
+    ret = mp_register_gsi(gsi, trig, pol);
+    if ( ret == -EEXIST )
+        return 0;
+    if ( ret )
+    {
+        gprintk(XENLOG_WARNING, "vioapic: error registering GSI %u: %d\n",
+                 gsi, ret);
+        return ret;
+    }
+    ret = allocate_and_map_gsi_pirq(currd, pirq, &pirq);
+    if ( ret )
+    {
+        gprintk(XENLOG_WARNING, "vioapic: error mapping GSI %u: %d\n",
+                 gsi, ret);
+        return ret;
+    }
+    pcidevs_lock();
+    ret = pt_irq_create_bind(currd, &pt_irq_bind);
+    if ( ret )
+    {
+        gprintk(XENLOG_WARNING, "vioapic: error binding GSI %u: %d\n",
+                gsi, ret);
+        write_lock(&currd->event_lock);
+        unmap_domain_pirq(currd, pirq);
+        write_unlock(&currd->event_lock);
+    }
+}
+
+/* File: arch/x86/hvm/vmsi.c, starting at line 794 */
+static void vpci_msi_disable(const struct pci_dev *pdev, int pirq,
+                             unsigned int nr, bool bound)
+{
+    unsigned int i;
+    ASSERT(pirq != INVALID_PIRQ);
+    pcidevs_lock();
+    for ( i = 0; i < nr && bound; i++ )
+    {
+        struct xen_domctl_bind_pt_irq bind = {
+            .machine_irq = pirq + i,
+            .irq_type = PT_IRQ_TYPE_MSI,
+        };
+        int rc;
+
+        rc = pt_irq_destroy_bind(pdev->domain, &bind);
+        ASSERT(!rc);
+    }
+    write_lock(&pdev->domain->event_lock);
+    unmap_domain_pirq(pdev->domain, pirq);
+}
+
+/* File: arch/x86/i8259.c, starting at line 60 */
+static struct hw_interrupt_type __read_mostly i8259A_irq_type = {
+    .typename = "XT-PIC",
+    .startup  = startup_8259A_irq,
+    .shutdown = disable_8259A_irq,
+    .enable   = enable_8259A_irq,
+    .disable  = disable_8259A_irq,
+    .ack      = mask_and_ack_8259A_irq,
+    .end      = end_8259A_irq
+};
+unsigned int __read_mostly io_apic_irqs;
+void cf_check disable_8259A_irq(struct irq_desc *desc)
+{
+}
+void __init make_8259A_irq(unsigned int irq)
+{
+    io_apic_irqs &= ~(1 << irq);
+    irq_to_desc(irq)->handler = &i8259A_irq_type;
+}
+void __init init_IRQ(void)
+{
+    int irq, cpu = smp_processor_id();
+    init_bsp_APIC();
+    init_8259A(0);
+    for (irq = 0; platform_legacy_irq(irq); irq++) {
+        struct irq_desc *desc = irq_to_desc(irq);
+        
+        if ( irq == 2 ) /* IRQ2 doesn't exist */
+            continue;
+        desc->handler = &i8259A_irq_type;
+        per_cpu(vector_irq, cpu)[LEGACY_VECTOR(irq)] = irq;
+        cpumask_copy(desc->arch.cpu_mask, cpumask_of(cpu));
+        desc->arch.vector = LEGACY_VECTOR(irq);
+    }
+}
+
+/* File: arch/x86/include/asm/apic.h, starting at line 201 */
+#define NMI_NONE	0
+
+/* File: arch/x86/include/asm/apicdef.h, starting at line 130 */
+#define MAX_IO_APICS 128
+
+/* File: arch/x86/include/asm/cache.h, starting at line 12 */
+#define __read_mostly __section(".data.read_mostly")
+
+/* File: arch/x86/include/asm/config.h, starting at line 10 */
+#define LONG_BYTEORDER 3
+#define BYTES_PER_LONG (1 << LONG_BYTEORDER)
+#define BITS_PER_LONG (BYTES_PER_LONG << 3)
+#define PML4_ENTRY_BITS  39
+#define PML4_ENTRY_BYTES (_AC(1,UL) << PML4_ENTRY_BITS)
+#define PML4_ADDR(_slot)                              \
+    (((_AC(_slot, UL) >> 8) * _AC(0xffff000000000000,UL)) | \
+     (_AC(_slot, UL) << PML4_ENTRY_BITS))
+#define DIRECTMAP_VIRT_START    (PML4_ADDR(262))
+#define DIRECTMAP_SIZE          (PML4_ENTRY_BYTES * (511 - 262))
+
+/* File: arch/x86/include/asm/current.h, starting at line 85 */
+static inline struct cpu_info *get_cpu_info(void)
+{
+#ifdef __clang__
+    /* Clang complains that sp in the else case is not initialised. */
+    unsigned long sp;
+    asm ( "mov %%rsp, %0" : "=r" (sp) );
+#else
+    register unsigned long sp asm("rsp");
+#endif
+
+    return get_cpu_info_from_stack(sp);
+}
+
+/* File: arch/x86/include/asm/irq.h, starting at line 66 */
+#define OPT_IRQ_VECTOR_MAP_DEFAULT 0 /* Do the default thing  */
+
+/* File: arch/x86/include/asm/x86_64/page.h, starting at line 49 */
+static inline void *__maddr_to_virt(unsigned long ma)
+{
+    /* Offset in the direct map, accounting for pdx compression */
+    unsigned long va_offset = maddr_to_directmapoff(ma);
+
+    ASSERT(va_offset < DIRECTMAP_SIZE);
+    return (void *)(DIRECTMAP_VIRT_START + va_offset);
+}
+
+/* File: arch/x86/io_apic.c, starting at line 48 */
+static DEFINE_SPINLOCK(ioapic_lock);
+bool __initdata ioapic_ack_new = true;
+int __read_mostly nr_ioapic_entries[MAX_IO_APICS];
+int __read_mostly nr_ioapics;
+static void cf_check mask_IO_APIC_irq(struct irq_desc *desc)
+{
+}
+static struct hw_interrupt_type ioapic_level_type;
+static hw_irq_controller ioapic_edge_type;
+static inline void ioapic_register_intr(int irq, unsigned long trigger)
+{
+    if ((trigger == IOAPIC_AUTO && IO_APIC_irq_trigger(irq)) ||
+        trigger == IOAPIC_LEVEL)
+        irq_desc[irq].handler = &ioapic_level_type;
+    else
+        irq_desc[irq].handler = &ioapic_edge_type;
+}
+static void __init setup_IO_APIC_irqs(void)
+{
+    struct IO_APIC_route_entry entry;
+    int apic, pin, idx, irq, first_notcon = 1, vector;
+    unsigned long flags;
+    apic_printk(APIC_VERBOSE, KERN_DEBUG "init IO_APIC IRQs\n");
+    for (apic = 0; apic < nr_ioapics; apic++) {
+        for (pin = 0; pin < nr_ioapic_entries[apic]; pin++) {
+            /*
+             * add it to the IO-APIC irq-routing table:
+             */
+            memset(&entry,0,sizeof(entry));
+
+            entry.delivery_mode = INT_DELIVERY_MODE;
+            entry.dest_mode = INT_DEST_MODE;
+            entry.mask = 0;                /* enable IRQ */
+
+            idx = find_irq_entry(apic,pin,mp_INT);
+            if (idx == -1) {
+                if (first_notcon) {
+                    apic_printk(APIC_VERBOSE, KERN_DEBUG
+                                " IO-APIC (apicid-pin) %d-%d",
+                                mp_ioapics[apic].mpc_apicid,
+                                pin);
+                    first_notcon = 0;
+                } else
+                    apic_printk(APIC_VERBOSE, ", %d-%d",
+                                mp_ioapics[apic].mpc_apicid, pin);
+                continue;
+            }
+
+            entry.trigger = irq_trigger(idx);
+            entry.polarity = irq_polarity(idx);
+
+            if (irq_trigger(idx)) {
+                entry.trigger = 1;
+                entry.mask = 1;
+            }
+
+            irq = pin_2_irq(idx, apic, pin);
+            /*
+             * skip adding the timer int on secondary nodes, which causes
+             * a small but painful rift in the time-space continuum
+             */
+            if (multi_timer_check(apic, irq))
+                continue;
+            else
+                add_pin_to_irq(irq, apic, pin);
+
+            if (!IO_APIC_IRQ(irq))
+                continue;
+
+            vector = assign_irq_vector(irq, NULL);
+            BUG_ON(vector < 0);
+            entry.vector = vector;
+            ioapic_register_intr(irq, IOAPIC_AUTO);
+
+            if (platform_legacy_irq(irq))
+                disable_8259A_irq(irq_to_desc(irq));
+
+            SET_DEST(entry, logical, cpu_mask_to_apicid(TARGET_CPUS));
+            spin_lock_irqsave(&ioapic_lock, flags);
+            __ioapic_write_entry(apic, pin, false, entry);
+            spin_unlock_irqrestore(&ioapic_lock, flags);
+        }
+    }
+}
+static void __init setup_ExtINT_IRQ0_pin(unsigned int apic, unsigned int pin, int vector)
+{
+    struct IO_APIC_route_entry entry;
+    memset(&entry,0,sizeof(entry));
+    disable_8259A_irq(irq_to_desc(0));
+    apic_write(APIC_LVT0, APIC_LVT_MASKED | APIC_DM_EXTINT);
+    entry.dest_mode = INT_DEST_MODE;
+    entry.mask = 0;					/* unmask IRQ now */
+    SET_DEST(entry, logical, cpu_mask_to_apicid(TARGET_CPUS));
+    entry.delivery_mode = INT_DELIVERY_MODE;
+    entry.polarity = 0;
+    entry.trigger = 0;
+    entry.vector = vector;
+    irq_desc[0].handler = &ioapic_edge_type;
+}
+static hw_irq_controller ioapic_edge_type = {
+    .typename 	= "IO-APIC-edge",
+    .startup 	= startup_edge_ioapic_irq,
+    .shutdown 	= irq_shutdown_none,
+    .enable 	= unmask_IO_APIC_irq,
+    .disable 	= irq_disable_none,
+    .ack 		= ack_edge_ioapic_irq,
+    .set_affinity 	= set_ioapic_affinity_irq,
+};
+static struct hw_interrupt_type __read_mostly ioapic_level_type = {
+    .typename 	= "IO-APIC-level",
+    .startup 	= startup_level_ioapic_irq,
+    .shutdown 	= mask_IO_APIC_irq,
+    .enable 	= unmask_IO_APIC_irq,
+    .disable 	= mask_IO_APIC_irq,
+    .ack 		= mask_and_ack_level_ioapic_irq,
+    .end 		= end_level_ioapic_irq_old,
+    .set_affinity 	= set_ioapic_affinity_irq,
+};
+static inline void init_IO_APIC_traps(void)
+{
+    int irq;
+    for (irq = 0; platform_legacy_irq(irq); irq++)
+        if (IO_APIC_IRQ(irq) && !irq_to_vector(irq))
+            make_8259A_irq(irq);
+}
+static void cf_check disable_lapic_irq(struct irq_desc *desc)
+{
+}
+static hw_irq_controller lapic_irq_type = {
+    .typename 	= "local-APIC-edge",
+    .startup 	= NULL, /* startup_irq() not used for IRQ0 */
+    .shutdown 	= NULL, /* shutdown_irq() not used for IRQ0 */
+    .enable 	= enable_lapic_irq,
+    .disable 	= disable_lapic_irq,
+    .ack 		= ack_lapic_irq,
+};
+static void __init check_timer(void)
+{
+    unsigned long flags;
+    local_irq_save(flags);
+    disable_8259A_irq(irq_to_desc(0));
+    vector = IRQ0_VECTOR;
+    clear_irq_vector(0);
+    if ((ret = bind_irq_vector(0, vector, &cpumask_all)))
+        printk(KERN_ERR"..IRQ0 is not set correctly with ioapic!!!, err:%d\n", ret);
+    irq_desc[0].status &= ~IRQ_DISABLED;
+    apic_write(APIC_LVT0, APIC_LVT_MASKED | APIC_DM_EXTINT);
+    init_8259A(1);
+    pin1  = find_isa_irq_pin(0, mp_INT);
+    apic1 = find_isa_irq_apic(0, mp_INT);
+    pin2  = ioapic_i8259.pin;
+    apic2 = ioapic_i8259.apic;
+    printk(KERN_INFO "..TIMER: vector=0x%02X apic1=%d pin1=%d apic2=%d pin2=%d\n",
+           vector, apic1, pin1, apic2, pin2);
+    if (pin1 != -1) {
+        /*
+         * Ok, does IRQ0 through the IOAPIC work?
+         */
+        unmask_IO_APIC_irq(irq_to_desc(0));
+        if (timer_irq_works()) {
+            local_irq_restore(flags);
+            return;
+        }
+
+        /*
+         * Intel chipsets from Skylake/ApolloLake onwards can statically clock
+         * gate the 8254 PIT.  This option is enabled by default in slightly
+         * later systems, as turning the PIT off is a prerequisite to entering
+         * the C11 power saving state.
+         *
+         * Xen currently depends on the legacy timer interrupt being active
+         * while IRQ routing is configured.
+         *
+         * If the user hasn't made an explicit choice, attempt to reconfigure
+         * the HPET into legacy mode to re-establish the timer interrupt.
+         */
+        if ( opt_hpet_legacy_replacement < 0 &&
+             hpet_enable_legacy_replacement_mode() )
+        {
+            printk(XENLOG_ERR "..no 8254 timer found - trying HPET Legacy Replacement Mode\n");
+
+            if ( timer_irq_works() )
+            {
+                printk(XENLOG_DEBUG
+                       "IRQ test with HPET Legacy Replacement Mode worked - disabling it again\n");
+                hpet_disable_legacy_replacement_mode();
+                local_irq_restore(flags);
+                return;
+            }
+
+            /* Legacy Replacement mode hasn't helped.  Undo it. */
+            printk(XENLOG_ERR "..no HPET timer found - reverting Legacy Replacement Mode\n");
+            hpet_disable_legacy_replacement_mode();
+        }
+
+        clear_IO_APIC_pin(apic1, pin1);
+        printk(KERN_ERR "..MP-BIOS bug: 8254 timer not connected to "
+               "IO-APIC\n");
+    }
+    printk(KERN_INFO "...trying to set up timer (IRQ0) through the 8259A ... ");
+    if (pin2 != -1) {
+        printk("\n..... (found pin %d) ...", pin2);
+        /*
+         * legacy devices should be connected to IO APIC #0
+         */
+        setup_ExtINT_IRQ0_pin(apic2, pin2, vector);
+        if (timer_irq_works()) {
+            local_irq_restore(flags);
+            printk("works.\n");
+            if (pin1 != -1)
+                replace_pin_at_irq(0, apic1, pin1, apic2, pin2);
+            else
+                add_pin_to_irq(0, apic2, pin2);
+            return;
+        }
+        /*
+         * Cleanup, just in case ...
+         */
+        clear_IO_APIC_pin(apic2, pin2);
+    }
+    printk(" failed.\n");
+    if (nmi_watchdog == NMI_IO_APIC) {
+        printk(KERN_WARNING "timer doesn't work through the IO-APIC - disabling NMI Watchdog!\n");
+        nmi_watchdog = 0;
+    }
+    printk(KERN_INFO "...trying to set up timer as Virtual Wire IRQ...");
+    disable_8259A_irq(irq_to_desc(0));
+    irq_desc[0].handler = &lapic_irq_type;
+    apic_write(APIC_LVT0, APIC_DM_FIXED | vector);	/* Fixed mode */
+    enable_8259A_irq(irq_to_desc(0));
+    if (timer_irq_works()) {
+        local_irq_restore(flags);
+        printk(" works.\n");
+        return;
+    }
+    apic_write(APIC_LVT0, APIC_LVT_MASKED | APIC_DM_FIXED | vector);
+    printk(" failed.\n");
+    printk(KERN_INFO "...trying to set up timer as ExtINT IRQ...");
+    init_8259A(0);
+    make_8259A_irq(0);
+}
+void __init setup_IO_APIC(void)
+{
+    if (acpi_ioapic)
+        io_apic_irqs = ~0;	/* all IRQs go through IOAPIC */
+    else
+        io_apic_irqs = ~PIC_IRQS;
+    printk("ENABLING IO-APIC IRQs\n");
+    printk(" -> Using %s ACK method\n", ioapic_ack_new ? "new" : "old");
+    if (ioapic_ack_new) {
+        ioapic_level_type.ack = irq_complete_move;
+        ioapic_level_type.end = end_level_ioapic_irq_new;
+    }
+    if (!acpi_ioapic)
+        setup_ioapic_ids_from_mpc();
+    sync_Arb_IDs();
+    setup_IO_APIC_irqs();
+    init_IO_APIC_traps();
+    check_timer();
+}
+int io_apic_set_pci_routing (int ioapic, int pin, int irq, int edge_level, int active_high_low)
+{
+    struct irq_desc *desc = irq_to_desc(irq);
+    struct IO_APIC_route_entry entry;
+    int vector;
+    if (!IO_APIC_IRQ(irq)) {
+        printk(KERN_ERR "IOAPIC[%d]: Invalid reference to IRQ %d\n",
+               ioapic, irq);
+        return -EINVAL;
+    }
+    memset(&entry,0,sizeof(entry));
+    entry.delivery_mode = INT_DELIVERY_MODE;
+    entry.dest_mode = INT_DEST_MODE;
+    entry.trigger = edge_level;
+    entry.polarity = active_high_low;
+    entry.mask  = 1;
+    if (!platform_legacy_irq(irq))
+        add_pin_to_irq(irq, ioapic, pin);
+    vector = assign_irq_vector(irq, NULL);
+    if (vector < 0)
+        return vector;
+    entry.vector = vector;
+    if (cpumask_intersects(desc->arch.cpu_mask, TARGET_CPUS)) {
+        cpumask_t *mask = this_cpu(scratch_cpumask);
+
+        cpumask_and(mask, desc->arch.cpu_mask, TARGET_CPUS);
+        SET_DEST(entry, logical, cpu_mask_to_apicid(mask));
+    } else {
+        printk(XENLOG_ERR "IRQ%d: no target CPU (%*pb vs %*pb)\n",
+               irq, CPUMASK_PR(desc->arch.cpu_mask), CPUMASK_PR(TARGET_CPUS));
+        desc->status |= IRQ_DISABLED;
+    }
+    apic_printk(APIC_DEBUG, KERN_DEBUG "IOAPIC[%d]: Set PCI routing entry "
+		"(%d-%d -> %#x -> IRQ %d Mode:%i Active:%i)\n", ioapic,
+		mp_ioapics[ioapic].mpc_apicid, pin, entry.vector, irq,
+		edge_level, active_high_low);
+    ioapic_register_intr(irq, edge_level);
+}
+int ioapic_guest_write(unsigned long physbase, unsigned int reg, u32 val)
+{
+    struct IO_APIC_route_entry rte = { };
+    unsigned long flags;
+    struct irq_desc *desc;
+    if ( (apic = ioapic_physbase_to_id(physbase)) < 0 )
+        return apic;
+    if ( (reg < 0x10) || (reg & 1) )
+        return 0;
+    pin = (reg - 0x10) >> 1;
+    *(u32 *)&rte = val;
+    if ( rte.delivery_mode > dest_LowestPrio )
+    {
+        printk("ERROR: Attempt to write weird IOAPIC destination mode!\n");
+        printk("       APIC=%d/%d, lo-reg=%x\n", apic, pin, val);
+        return -EINVAL;
+    }
+    rte.delivery_mode = INT_DELIVERY_MODE;
+    rte.dest_mode     = INT_DEST_MODE;
+    irq = apic_pin_2_gsi_irq(apic, pin);
+    if ( irq < 0 )
+        return irq;
+    desc = irq_to_desc(irq);
+    if ( !rte.mask )
+    {
+        pirq = (irq >= 256) ? irq : rte.vector;
+        if ( pirq >= hardware_domain->nr_pirqs )
+            return -EINVAL;
+    }
+    else
+        pirq = -1;
+    if ( desc->action )
+    {
+        spin_lock_irqsave(&ioapic_lock, flags);
+        ret = io_apic_read(apic, 0x10 + 2 * pin);
+        spin_unlock_irqrestore(&ioapic_lock, flags);
+        rte.vector = desc->arch.vector;
+        if ( *(u32*)&rte != ret )
+            WARN_BOGUS_WRITE("old_entry=%08x pirq=%d\n" XENLOG_INFO
+                             "IO-APIC: Attempt to modify IO-APIC pin for in-use IRQ!",
+                             ret, pirq);
+        return 0;
+    }
+    if ( desc->arch.vector <= 0 || desc->arch.vector > LAST_DYNAMIC_VECTOR ||
+         desc->handler->enable == enable_8259A_irq )
+    {
+        int vector = desc->arch.vector;
+
+        if ( vector < FIRST_HIPRIORITY_VECTOR )
+            add_pin_to_irq(irq, apic, pin);
+        else
+            desc->arch.vector = IRQ_VECTOR_UNASSIGNED;
+        ret = assign_irq_vector(irq, NULL);
+        if ( ret < 0 )
+        {
+            if ( vector < FIRST_HIPRIORITY_VECTOR )
+                remove_pin_from_irq(irq, apic, pin);
+            else
+                desc->arch.vector = vector;
+            return ret;
+        }
+
+        printk(XENLOG_INFO "allocated vector %02x for irq %d\n", ret, irq);
+    }
+    if ( pirq >= 0 )
+    {
+        write_lock(&hardware_domain->event_lock);
+        ret = map_domain_pirq(hardware_domain, pirq, irq,
+                              MAP_PIRQ_TYPE_GSI, NULL);
+        write_unlock(&hardware_domain->event_lock);
+        if ( ret < 0 )
+            return ret;
+    }
+    spin_lock_irqsave(&ioapic_lock, flags);
+    desc->handler = rte.trigger ? 
+        &ioapic_level_type: &ioapic_edge_type;
+    rte.mask = rte.trigger;
+    rte.vector = desc->arch.vector;
+    if ( cpumask_intersects(desc->arch.cpu_mask, TARGET_CPUS) )
+    {
+        cpumask_t *mask = this_cpu(scratch_cpumask);
+
+        cpumask_and(mask, desc->arch.cpu_mask, TARGET_CPUS);
+        SET_DEST(rte, logical, cpu_mask_to_apicid(mask));
+    }
+    else
+    {
+        gprintk(XENLOG_ERR, "IRQ%d: no target CPU (%*pb vs %*pb)\n",
+               irq, CPUMASK_PR(desc->arch.cpu_mask), CPUMASK_PR(TARGET_CPUS));
+        desc->status |= IRQ_DISABLED;
+        rte.mask = 1;
+    }
+    __ioapic_write_entry(apic, pin, false, rte);
+    spin_unlock_irqrestore(&ioapic_lock, flags);
+    return 0;
+}
+
+/* File: arch/x86/irq.c, starting at line 35 */
+unsigned int __read_mostly nr_irqs_gsi = 16;
+unsigned int __read_mostly nr_irqs;
+int __read_mostly opt_irq_vector_map = OPT_IRQ_VECTOR_MAP_DEFAULT;
+struct irq_desc __read_mostly *irq_desc = NULL;
+DEFINE_PER_CPU(vector_irq_t, vector_irq);
+int create_irq(nodeid_t node, bool grant_access)
+{
+    struct irq_desc *desc;
+    for (irq = nr_irqs_gsi; irq < nr_irqs; irq++)
+    {
+        desc = irq_to_desc(irq);
+        if (cmpxchg(&desc->arch.used, IRQ_UNUSED, IRQ_RESERVED) == IRQ_UNUSED)
+           break;
+    }
+    if (irq >= nr_irqs)
+         return -ENOSPC;
+    ret = init_one_irq_desc(desc);
+}
+void destroy_irq(unsigned int irq)
+{
+    struct irq_desc *desc = irq_to_desc(irq);
+    unsigned long flags;
+    BUG_ON(!MSI_IRQ(irq));
+    if ( desc->arch.creator_domid != DOMID_INVALID )
+    {
+        struct domain *d = rcu_lock_domain_by_id(desc->arch.creator_domid);
+
+        if ( d )
+        {
+            int err = irq_deny_access(d, irq);
+
+            if ( err )
+                printk(XENLOG_G_ERR
+                       "Could not revoke %pd access to IRQ%u (error %d)\n",
+                       d, irq, err);
+
+            rcu_unlock_domain(d);
+        }
+
+        desc->arch.creator_domid = DOMID_INVALID;
+    }
+    spin_lock_irqsave(&desc->lock, flags);
+    desc->status  &= ~IRQ_GUEST;
+    desc->handler->shutdown(desc);
+    desc->status |= IRQ_DISABLED;
+    desc->action  = NULL;
+    desc->msi_desc = NULL;
+    cpumask_setall(desc->affinity);
+    spin_unlock_irqrestore(&desc->lock, flags);
+    do { smp_mb(); } while ( desc->status & IRQ_INPROGRESS );
+    spin_lock_irqsave(&desc->lock, flags);
+    desc->handler = &no_irq_type;
+}
+int __init init_irq_data(void)
+{
+    struct irq_desc *desc;
+    for ( vector = 0; vector < X86_NR_VECTORS; ++vector )
+        this_cpu(vector_irq)[vector] = INT_MIN;
+    irq_desc = xzalloc_array(struct irq_desc, nr_irqs);
+    if ( !irq_desc )
+        return -ENOMEM;
+    for ( irq = 0; irq < nr_irqs_gsi; irq++ )
+    {
+        int rc;
+
+        desc = irq_to_desc(irq);
+        desc->irq = irq;
+
+        rc = init_one_irq_desc(desc);
+        if ( rc )
+            return rc;
+    }
+}
+hw_irq_controller no_irq_type = {
+    "none",
+    irq_startup_none,
+    irq_shutdown_none,
+    irq_enable_none,
+    irq_disable_none,
+    ack_none,
+};
+static irq_guest_action_t *guest_action(const struct irq_desc *desc)
+{
+    return desc->status & IRQ_GUEST ? (void *)desc->action : NULL;
+}
+struct irq_desc *pirq_spin_lock_irq_desc(
+    const struct pirq *pirq, unsigned long *pflags)
+{
+    struct irq_desc *desc;
+    unsigned long flags;
+
+    for ( ; ; )
+    {
+        int irq = pirq->arch.irq;
+
+        if ( irq <= 0 )
+            return NULL;
+
+        desc = irq_to_desc(irq);
+        spin_lock_irqsave(&desc->lock, flags);
+        if ( irq == pirq->arch.irq )
+            break;
+        spin_unlock_irqrestore(&desc->lock, flags);
+    }
+
+    if ( pflags )
+        *pflags = flags;
+
+    return desc;
+}
+static irq_guest_action_t *__pirq_guest_unbind(
+    struct domain *d, struct pirq *pirq, struct irq_desc *desc)
+{
+    irq_guest_action_t *action = guest_action(desc);
+    cpumask_t           cpu_eoi_map;
+    int                 i;
+    if ( unlikely(action == NULL) )
+    {
+        dprintk(XENLOG_G_WARNING, "dom%d: pirq %d: desc->action is NULL!\n",
+                d->domain_id, pirq->pirq);
+        BUG_ON(!(desc->status & IRQ_GUEST));
+        return NULL;
+    }
+    for ( i = 0; (i < action->nr_guests) && (action->guest[i] != d); i++ )
+        continue;
+    BUG_ON(i == action->nr_guests);
+    memmove(&action->guest[i], &action->guest[i+1],
+            (action->nr_guests-i-1) * sizeof(action->guest[0]));
+    action->nr_guests--;
+    switch ( action->ack_type )
+    {
+    case ACKTYPE_UNMASK:
+        if ( test_and_clear_bool(pirq->masked) &&
+             (--action->in_flight == 0) &&
+             desc->handler->end )
+                desc->handler->end(desc, 0);
+        break;
+    case ACKTYPE_EOI:
+        /* NB. If #guests == 0 then we clear the eoi_map later on. */
+        if ( test_and_clear_bool(pirq->masked) &&
+             (--action->in_flight == 0) &&
+             (action->nr_guests != 0) )
+        {
+            cpumask_copy(&cpu_eoi_map, action->cpu_eoi_map);
+            spin_unlock_irq(&desc->lock);
+            on_selected_cpus(&cpu_eoi_map, set_eoi_ready, desc, 0);
+            spin_lock_irq(&desc->lock);
+        }
+        break;
+    }
+    BUG_ON(pirq->masked);
+    if ( action->nr_guests != 0 )
+        return NULL;
+    BUG_ON(action->in_flight != 0);
+// CHECK THIS INDIRECT CALL (original line 1733, column 5)
+    desc->handler->disable(...);
+}
+void pirq_guest_unbind(struct domain *d, struct pirq *pirq)
+{
+    irq_guest_action_t *oldaction = NULL;
+    struct irq_desc *desc;
+    int irq = 0;
+    WARN_ON(!rw_is_write_locked(&d->event_lock));
+    BUG_ON(!local_irq_is_enabled());
+    desc = pirq_spin_lock_irq_desc(pirq, NULL);
+    if ( desc == NULL )
+    {
+        irq = -pirq->arch.irq;
+        BUG_ON(irq <= 0);
+        desc = irq_to_desc(irq);
+        spin_lock_irq(&desc->lock);
+        clear_domain_irq_pirq(d, irq, pirq);
+    }
+    else
+    {
+        oldaction = __pirq_guest_unbind(d, pirq, desc);
+    }
+}
+static bool pirq_guest_force_unbind(struct domain *d, struct pirq *pirq)
+{
+    struct irq_desc *desc;
+    irq_guest_action_t *action, *oldaction = NULL;
+    unsigned int i;
+    bool bound = false;
+
+    WARN_ON(!rw_is_write_locked(&d->event_lock));
+
+    BUG_ON(!local_irq_is_enabled());
+    desc = pirq_spin_lock_irq_desc(pirq, NULL);
+    BUG_ON(desc == NULL);
+
+    action = guest_action(desc);
+    if ( unlikely(action == NULL) )
+    {
+        if ( desc->status & IRQ_GUEST )
+            dprintk(XENLOG_G_WARNING, "%pd: pirq %d: desc->action is NULL!\n",
+                    d, pirq->pirq);
+        goto out;
+    }
+
+    for ( i = 0; (i < action->nr_guests) && (action->guest[i] != d); i++ )
+        continue;
+    if ( i == action->nr_guests )
+        goto out;
+
+    bound = true;
+    oldaction = __pirq_guest_unbind(d, pirq, desc);
+
+ out:
+    spin_unlock_irq(&desc->lock);
+
+    if ( oldaction != NULL )
+    {
+        kill_timer(&oldaction->eoi_timer);
+        free_cpumask_var(oldaction->cpu_eoi_map);
+        xfree(oldaction);
+    }
+
+    return bound;
+}
+int map_domain_pirq(
+    struct domain *d, int pirq, int irq, int type, void *data)
+{
+    int ret = 0;
+    int old_irq, old_pirq;
+    struct pirq *info;
+    struct irq_desc *desc;
+    unsigned long flags;
+    DECLARE_BITMAP(prepared, MAX_MSI_IRQS) = {};
+    DECLARE_BITMAP(granted, MAX_MSI_IRQS) = {};
+
+    ASSERT(rw_is_write_locked(&d->event_lock));
+
+    if ( !irq_access_permitted(current->domain, irq))
+        return -EPERM;
+
+    if ( pirq < 0 || pirq >= d->nr_pirqs || irq <= 0 || irq >= nr_irqs )
+    {
+        dprintk(XENLOG_G_ERR, "dom%d: invalid pirq %d or irq %d\n",
+                d->domain_id, pirq, irq);
+        return -EINVAL;
+    }
+
+    old_irq = domain_pirq_to_irq(d, pirq);
+    old_pirq = domain_irq_to_pirq(d, irq);
+
+    if ( (old_irq > 0 && (old_irq != irq) ) ||
+         (old_pirq && (old_pirq != pirq)) )
+    {
+        dprintk(XENLOG_G_WARNING,
+                "dom%d: pirq %d or irq %d already mapped (%d,%d)\n",
+                d->domain_id, pirq, irq, old_pirq, old_irq);
+        return 0;
+    }
+
+    ret = xsm_map_domain_irq(XSM_HOOK, d, irq, data);
+    if ( ret )
+    {
+        dprintk(XENLOG_G_ERR, "dom%d: could not permit access to irq %d mapping to pirq %d\n",
+                d->domain_id, irq, pirq);
+        return ret;
+    }
+
+    if ( likely(!irq_access_permitted(d, irq)) )
+    {
+        ret = irq_permit_access(d, irq);
+        if ( ret )
+        {
+            printk(XENLOG_G_ERR
+                   "dom%d: could not permit access to IRQ%d (pirq %d)\n",
+                  d->domain_id, irq, pirq);
+            return ret;
+        }
+        __set_bit(0, granted);
+    }
+
+    ret = prepare_domain_irq_pirq(d, irq, pirq, &info);
+    if ( ret < 0 )
+        goto revoke;
+    if ( !ret )
+        __set_bit(0, prepared);
+
+    desc = irq_to_desc(irq);
+
+    if ( type == MAP_PIRQ_TYPE_MSI || type == MAP_PIRQ_TYPE_MULTI_MSI )
+    {
+        struct msi_info *msi = (struct msi_info *)data;
+        struct msi_desc *msi_desc;
+        struct pci_dev *pdev;
+        unsigned int nr = 0;
+
+        ASSERT(pcidevs_locked());
+
+        ret = -ENODEV;
+        if ( !cpu_has_apic )
+            goto done;
+
+        pdev = pci_get_pdev(d, msi->sbdf);
+        if ( !pdev )
+            goto done;
+
+        ret = pci_enable_msi(msi, &msi_desc);
+        if ( ret )
+        {
+            if ( ret > 0 )
+            {
+                msi->entry_nr = ret;
+                ret = -ENFILE;
+            }
+            goto done;
+        }
+
+        spin_lock_irqsave(&desc->lock, flags);
+
+        if ( desc->handler != &no_irq_type )
+        {
+            spin_unlock_irqrestore(&desc->lock, flags);
+            dprintk(XENLOG_G_ERR, "dom%d: irq %d in use\n",
+                    d->domain_id, irq);
+            pci_disable_msi(msi_desc);
+            msi_desc->irq = -1;
+            msi_free_irq(msi_desc);
+            ret = -EBUSY;
+            goto done;
+        }
+
+        while ( !(ret = setup_msi_irq(desc, msi_desc + nr)) )
+        {
+            if ( opt_irq_vector_map == OPT_IRQ_VECTOR_MAP_PERDEV &&
+                 !desc->arch.used_vectors )
+            {
+                desc->arch.used_vectors = &pdev->arch.used_vectors;
+                if ( desc->arch.vector != IRQ_VECTOR_UNASSIGNED )
+                {
+                    int vector = desc->arch.vector;
+
+                    ASSERT(!test_bit(vector, desc->arch.used_vectors));
+                    set_bit(vector, desc->arch.used_vectors);
+                }
+            }
+            if ( type == MAP_PIRQ_TYPE_MSI ||
+                 msi_desc->msi_attrib.type != PCI_CAP_ID_MSI ||
+                 ++nr == msi->entry_nr )
+                break;
+
+            set_domain_irq_pirq(d, irq, info);
+            spin_unlock_irqrestore(&desc->lock, flags);
+
+            info = NULL;
+            irq = create_irq(NUMA_NO_NODE, true);
+            ret = irq >= 0 ? prepare_domain_irq_pirq(d, irq, pirq + nr, &info)
+                           : irq;
+            if ( ret < 0 )
+                break;
+            if ( !ret )
+                __set_bit(nr, prepared);
+            msi_desc[nr].irq = irq;
+
+            if ( likely(!irq_access_permitted(d, irq)) )
+            {
+                if ( irq_permit_access(d, irq) )
+                    printk(XENLOG_G_WARNING
+                           "dom%d: could not permit access to IRQ%d (pirq %d)\n",
+                           d->domain_id, irq, pirq);
+                else
+                    __set_bit(nr, granted);
+            }
+
+            desc = irq_to_desc(irq);
+            spin_lock_irqsave(&desc->lock, flags);
+
+            if ( desc->handler != &no_irq_type )
+            {
+                dprintk(XENLOG_G_ERR, "dom%d: irq %d (pirq %u) in use (%s)\n",
+                        d->domain_id, irq, pirq + nr, desc->handler->typename);
+                ret = -EBUSY;
+                break;
+            }
+        }
+
+        if ( ret )
+        {
+            spin_unlock_irqrestore(&desc->lock, flags);
+            pci_disable_msi(msi_desc);
+            if ( nr )
+            {
+                ASSERT(msi_desc->irq >= 0);
+                desc = irq_to_desc(msi_desc->irq);
+                spin_lock_irqsave(&desc->lock, flags);
+                desc->handler = &no_irq_type;
+                desc->msi_desc = NULL;
+                spin_unlock_irqrestore(&desc->lock, flags);
+            }
+            while ( nr )
+            {
+                if ( irq >= 0 && test_bit(nr, granted) &&
+                     irq_deny_access(d, irq) )
+                    printk(XENLOG_G_ERR
+                           "dom%d: could not revoke access to IRQ%d (pirq %d)\n",
+                           d->domain_id, irq, pirq);
+                if ( info && test_bit(nr, prepared) )
+                    cleanup_domain_irq_pirq(d, irq, info);
+                info = pirq_info(d, pirq + --nr);
+                irq = info->arch.irq;
+            }
+            msi_desc->irq = -1;
+            msi_free_irq(msi_desc);
+            goto done;
+        }
+
+        set_domain_irq_pirq(d, irq, info);
+        spin_unlock_irqrestore(&desc->lock, flags);
+    }
+    else
+    {
+        spin_lock_irqsave(&desc->lock, flags);
+        set_domain_irq_pirq(d, irq, info);
+        spin_unlock_irqrestore(&desc->lock, flags);
+        ret = 0;
+    }
+
+done:
+    if ( ret )
+    {
+        if ( test_bit(0, prepared) )
+            cleanup_domain_irq_pirq(d, irq, info);
+ revoke:
+        if ( test_bit(0, granted) && irq_deny_access(d, irq) )
+            printk(XENLOG_G_ERR
+                   "dom%d: could not revoke access to IRQ%d (pirq %d)\n",
+                   d->domain_id, irq, pirq);
+    }
+    return ret;
+}
+int unmap_domain_pirq(struct domain *d, int pirq)
+{
+    struct irq_desc *desc;
+    int irq, ret = 0, rc;
+    unsigned int i, nr = 1;
+    bool forced_unbind;
+    struct pirq *info;
+    struct msi_desc *msi_desc = NULL;
+
+    if ( (pirq < 0) || (pirq >= d->nr_pirqs) )
+        return -EINVAL;
+
+    ASSERT(pcidevs_locked());
+    ASSERT(rw_is_write_locked(&d->event_lock));
+
+    info = pirq_info(d, pirq);
+    if ( !info || (irq = info->arch.irq) <= 0 )
+    {
+        dprintk(XENLOG_G_ERR, "dom%d: pirq %d not mapped\n",
+                d->domain_id, pirq);
+        ret = -EINVAL;
+        goto done;
+    }
+
+    desc = irq_to_desc(irq);
+    msi_desc = desc->msi_desc;
+    if ( msi_desc && msi_desc->msi_attrib.type == PCI_CAP_ID_MSI )
+    {
+        if ( msi_desc->msi_attrib.entry_nr )
+        {
+            printk(XENLOG_G_ERR
+                   "dom%d: trying to unmap secondary MSI pirq %d\n",
+                   d->domain_id, pirq);
+            ret = -EBUSY;
+            goto done;
+        }
+        nr = msi_desc->msi.nvec;
+    }
+
+    /*
+     * When called by complete_domain_destroy via RCU, current is a random
+     * domain.  Skip the XSM check since this is a Xen-initiated action.
+     */
+    if ( !d->is_dying )
+        ret = xsm_unmap_domain_irq(XSM_HOOK, d, irq,
+                                   msi_desc ? msi_desc->dev : NULL);
+
+    if ( ret )
+        goto done;
+
+    forced_unbind = pirq_guest_force_unbind(d, info);
+    if ( forced_unbind )
+        dprintk(XENLOG_G_WARNING, "dom%d: forcing unbind of pirq %d\n",
+                d->domain_id, pirq);
+
+    if ( msi_desc != NULL )
+        pci_disable_msi(msi_desc);
+
+    for ( i = 0; i < nr; i++, info = pirq_info(d, pirq + i) )
+    {
+        unsigned long flags;
+
+        if ( !info || info->arch.irq <= 0 )
+        {
+            printk(XENLOG_G_ERR "%pd: MSI pirq %d not mapped\n",
+                   d, pirq + i);
+            continue;
+        }
+        irq = info->arch.irq;
+        desc = irq_to_desc(irq);
+
+        spin_lock_irqsave(&desc->lock, flags);
+
+        BUG_ON(irq != domain_pirq_to_irq(d, pirq + i));
+        BUG_ON(desc->msi_desc != msi_desc + i);
+
+        if ( !forced_unbind )
+            clear_domain_irq_pirq(d, irq, info);
+        else
+        {
+            info->arch.irq = -irq;
+            radix_tree_replace_slot(
+                radix_tree_lookup_slot(&d->arch.irq_pirq, irq),
+                radix_tree_int_to_ptr(-pirq));
+        }
+
+        if ( msi_desc )
+        {
+            desc->handler = &no_irq_type;
+            desc->msi_desc = NULL;
+        }
+
+        spin_unlock_irqrestore(&desc->lock, flags);
+
+        if ( !forced_unbind )
+            cleanup_domain_irq_pirq(d, irq, info);
+
+        rc = irq_deny_access(d, irq);
+        if ( rc )
+        {
+            printk(XENLOG_G_ERR
+                   "dom%d: could not deny access to IRQ%d (pirq %d)\n",
+                   d->domain_id, irq, pirq + i);
+            ret = rc;
+        }
+    }
+
+    if (msi_desc)
+        msi_free_irq(msi_desc);
+
+ done:
+    return ret;
+}
+void free_domain_pirqs(struct domain *d)
+{
+    int i;
+    pcidevs_lock();
+    write_lock(&d->event_lock);
+    for ( i = 0; i < d->nr_pirqs; i++ )
+        if ( domain_pirq_to_irq(d, i) > 0 )
+            unmap_domain_pirq(d, i);
+}
+int allocate_and_map_gsi_pirq(struct domain *d, int index, int *pirq_p)
+{
+    int irq, pirq, ret;
+
+    if ( index < 0 || index >= nr_irqs_gsi )
+    {
+        dprintk(XENLOG_G_ERR, "dom%d: map invalid irq %d\n", d->domain_id,
+                index);
+        return -EINVAL;
+    }
+
+    irq = domain_pirq_to_irq(current->domain, index);
+    if ( irq <= 0 )
+    {
+        if ( is_hardware_domain(current->domain) )
+            irq = index;
+        else
+        {
+            dprintk(XENLOG_G_ERR, "dom%d: map pirq with incorrect irq!\n",
+                    d->domain_id);
+            return -EINVAL;
+        }
+    }
+
+    /* Verify or get pirq. */
+    write_lock(&d->event_lock);
+    pirq = allocate_pirq(d, index, *pirq_p, irq, MAP_PIRQ_TYPE_GSI, NULL);
+    if ( pirq < 0 )
+    {
+        ret = pirq;
+        goto done;
+    }
+
+    ret = map_domain_pirq(d, pirq, irq, MAP_PIRQ_TYPE_GSI, NULL);
+    if ( !ret )
+        *pirq_p = pirq;
+
+ done:
+    write_unlock(&d->event_lock);
+
+    return ret;
+}
+int allocate_and_map_msi_pirq(struct domain *d, int index, int *pirq_p,
+                              int type, struct msi_info *msi)
+{
+    int irq, pirq, ret;
+
+    switch ( type )
+    {
+    case MAP_PIRQ_TYPE_MSI:
+        if ( !msi->table_base )
+            msi->entry_nr = 1;
+        irq = index;
+        if ( irq == -1 )
+        {
+    case MAP_PIRQ_TYPE_MULTI_MSI:
+            irq = create_irq(NUMA_NO_NODE, true);
+        }
+
+        if ( irq < nr_irqs_gsi || irq >= nr_irqs )
+        {
+            dprintk(XENLOG_G_ERR, "dom%d: can't create irq for msi!\n",
+                    d->domain_id);
+            return -EINVAL;
+        }
+        break;
+
+    default:
+        dprintk(XENLOG_G_ERR, "dom%d: wrong pirq type %x\n",
+                d->domain_id, type);
+        ASSERT_UNREACHABLE();
+        return -EINVAL;
+    }
+
+    msi->irq = irq;
+
+    pcidevs_lock();
+    /* Verify or get pirq. */
+    write_lock(&d->event_lock);
+    pirq = allocate_pirq(d, index, *pirq_p, irq, type, &msi->entry_nr);
+    if ( pirq < 0 )
+    {
+        ret = pirq;
+        goto done;
+    }
+
+    ret = map_domain_pirq(d, pirq, irq, type, msi);
+    if ( !ret )
+        *pirq_p = pirq;
+
+ done:
+    write_unlock(&d->event_lock);
+    pcidevs_unlock();
+    if ( ret )
+    {
+        switch ( type )
+        {
+        case MAP_PIRQ_TYPE_MSI:
+            if ( index == -1 )
+        case MAP_PIRQ_TYPE_MULTI_MSI:
+                destroy_irq(irq);
+            break;
+        }
+    }
+
+    return ret;
+}
+
+/* File: arch/x86/mm.c, starting at line 151 */
+struct rangeset *__read_mostly mmio_ro_ranges;
+
+/* File: arch/x86/mpparse.c, starting at line 36 */
+bool __initdata smp_found_config;
+struct mpc_config_ioapic __read_mostly mp_ioapics[MAX_IO_APICS];
+
+/* File: arch/x86/msi.c, starting at line 411 */
+void cf_check mask_msi_irq(struct irq_desc *desc)
+{
+}
+static hw_irq_controller pci_msi_maskable = {
+    .typename     = "PCI-MSI/-X",
+    .startup      = startup_msi_irq,
+    .shutdown     = shutdown_msi_irq,
+    .enable       = unmask_msi_irq,
+    .disable      = mask_msi_irq,
+    .ack          = ack_maskable_msi_irq,
+    .set_affinity = set_msi_affinity
+};
+static hw_irq_controller pci_msi_nonmaskable = {
+    .typename     = "PCI-MSI",
+    .startup      = irq_startup_none,
+    .shutdown     = irq_shutdown_none,
+    .enable       = irq_enable_none,
+    .disable      = irq_disable_none,
+    .ack          = ack_nonmaskable_msi_irq,
+    .end          = end_nonmaskable_irq,
+    .set_affinity = set_msi_affinity
+};
+int setup_msi_irq(struct irq_desc *desc, struct msi_desc *msidesc)
+{
+    const struct pci_dev *pdev = msidesc->dev;
+    unsigned int cpos = msix_control_reg(msidesc->msi_attrib.pos);
+    u16 control = ~0;
+    int rc;
+    if ( msidesc->msi_attrib.type == PCI_CAP_ID_MSIX )
+    {
+        control = pci_conf_read16(pdev->sbdf, cpos);
+        if ( !(control & PCI_MSIX_FLAGS_ENABLE) )
+            pci_conf_write16(pdev->sbdf, cpos,
+                             control | (PCI_MSIX_FLAGS_ENABLE |
+                                        PCI_MSIX_FLAGS_MASKALL));
+    }
+    rc = __setup_msi_irq(desc, msidesc,
+                         msi_maskable_irq(msidesc) ? &pci_msi_maskable
+                                                   : &pci_msi_nonmaskable);
+}
+int __setup_msi_irq(struct irq_desc *desc, struct msi_desc *msidesc,
+                    hw_irq_controller *handler)
+{
+    struct msi_msg msg;
+    int ret;
+    desc->msi_desc = msidesc;
+    desc->handler = handler;
+    msi_compose_msg(desc->arch.vector, desc->arch.cpu_mask, &msg);
+    ret = write_msi_msg(msidesc, &msg);
+    if ( unlikely(ret) )
+    {
+        desc->handler = &no_irq_type;
+        desc->msi_desc = NULL;
+    }
+    return ret;
+}
+int msi_free_irq(struct msi_desc *entry)
+{
+    unsigned int nr = entry->msi_attrib.type != PCI_CAP_ID_MSIX
+                      ? entry->msi.nvec : 1;
+    while ( nr-- )
+    {
+        if ( entry[nr].irq >= 0 )
+            destroy_irq(entry[nr].irq);
+
+        /* Free the unused IRTE if intr remap enabled */
+        if ( iommu_intremap )
+            iommu_update_ire_from_msi(entry + nr, NULL);
+    }
+}
+
+/* File: arch/x86/nmi.c, starting at line 37 */
+unsigned int nmi_watchdog = NMI_NONE;
+bool __initdata opt_watchdog;
+
+/* File: arch/x86/percpu.c, starting at line 7 */
+unsigned long __per_cpu_offset[NR_CPUS];
+
+/* File: arch/x86/physdev.c, starting at line 141 */
+int physdev_unmap_pirq(domid_t domid, int pirq)
+{
+    struct domain *d;
+    int ret = 0;
+
+    d = rcu_lock_domain_by_any_id(domid);
+    if ( d == NULL )
+        return -ESRCH;
+
+    if ( domid != DOMID_SELF || !is_hvm_domain(d) || !has_pirq(d) )
+        ret = xsm_unmap_domain_pirq(XSM_DM_PRIV, d);
+    if ( ret )
+        goto free_domain;
+
+    if ( is_hvm_domain(d) && has_pirq(d) )
+    {
+        write_lock(&d->event_lock);
+        if ( domain_pirq_to_emuirq(d, pirq) != IRQ_UNBOUND )
+            ret = unmap_domain_pirq_emuirq(d, pirq);
+        write_unlock(&d->event_lock);
+        if ( domid == DOMID_SELF || ret )
+            goto free_domain;
+    }
+
+    pcidevs_lock();
+    write_lock(&d->event_lock);
+    ret = unmap_domain_pirq(d, pirq);
+    write_unlock(&d->event_lock);
+    pcidevs_unlock();
+
+ free_domain:
+    rcu_unlock_domain(d);
+    return ret;
+}
+ret_t do_physdev_op(int cmd, XEN_GUEST_HANDLE_PARAM(void) arg)
+{
+    int irq;
+    ret_t ret;
+    struct domain *currd = current->domain;
+
+    switch ( cmd )
+    {
+    case PHYSDEVOP_eoi: {
+        struct physdev_eoi eoi;
+        struct pirq *pirq;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&eoi, arg, 1) != 0 )
+            break;
+        ret = -EINVAL;
+        if ( eoi.irq >= currd->nr_pirqs )
+            break;
+        read_lock(&currd->event_lock);
+        pirq = pirq_info(currd, eoi.irq);
+        if ( !pirq ) {
+            read_unlock(&currd->event_lock);
+            break;
+        }
+        if ( currd->arch.auto_unmask )
+            evtchn_unmask(pirq->evtchn);
+        if ( is_pv_domain(currd) || domain_pirq_to_irq(currd, eoi.irq) > 0 )
+            pirq_guest_eoi(pirq);
+        if ( is_hvm_domain(currd) &&
+             domain_pirq_to_emuirq(currd, eoi.irq) > 0 )
+        {
+            struct hvm_irq *hvm_irq = hvm_domain_irq(currd);
+            int gsi = domain_pirq_to_emuirq(currd, eoi.irq);
+
+            /* if this is a level irq and count > 0, send another
+             * notification */ 
+            if ( gsi >= NR_ISAIRQS /* ISA irqs are edge triggered */
+                    && hvm_irq->gsi_assert_count[gsi] )
+                send_guest_pirq(currd, pirq);
+        }
+        read_unlock(&currd->event_lock);
+        ret = 0;
+        break;
+    }
+
+    case PHYSDEVOP_pirq_eoi_gmfn_v2:
+    case PHYSDEVOP_pirq_eoi_gmfn_v1: {
+        struct physdev_pirq_eoi_gmfn info;
+        struct page_info *page;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&info, arg, 1) != 0 )
+            break;
+
+        ret = -EINVAL;
+        page = get_page_from_gfn(current->domain, info.gmfn, NULL, P2M_ALLOC);
+        if ( !page )
+            break;
+        if ( !get_page_type(page, PGT_writable_page) )
+        {
+            put_page(page);
+            break;
+        }
+
+        if ( cmpxchg(&currd->arch.pirq_eoi_map_mfn,
+                     0, mfn_x(page_to_mfn(page))) != 0 )
+        {
+            put_page_and_type(page);
+            ret = -EBUSY;
+            break;
+        }
+
+        currd->arch.pirq_eoi_map = __map_domain_page_global(page);
+        if ( currd->arch.pirq_eoi_map == NULL )
+        {
+            currd->arch.pirq_eoi_map_mfn = 0;
+            put_page_and_type(page);
+            ret = -ENOSPC;
+            break;
+        }
+        if ( cmd == PHYSDEVOP_pirq_eoi_gmfn_v1 )
+            currd->arch.auto_unmask = 1;
+
+        ret = 0;
+        break;
+    }
+
+    /* Legacy since 0x00030202. */
+    case PHYSDEVOP_IRQ_UNMASK_NOTIFY: {
+        ret = pirq_guest_unmask(currd);
+        break;
+    }
+
+    case PHYSDEVOP_irq_status_query: {
+        struct physdev_irq_status_query irq_status_query;
+        ret = -EFAULT;
+        if ( copy_from_guest(&irq_status_query, arg, 1) != 0 )
+            break;
+        irq = irq_status_query.irq;
+        ret = -EINVAL;
+        if ( (irq < 0) || (irq >= currd->nr_pirqs) )
+            break;
+        irq_status_query.flags = 0;
+        if ( is_hvm_domain(currd) &&
+             domain_pirq_to_irq(currd, irq) <= 0 &&
+             domain_pirq_to_emuirq(currd, irq) == IRQ_UNBOUND )
+        {
+            ret = -EINVAL;
+            break;
+        }
+
+        /*
+         * Even edge-triggered or message-based IRQs can need masking from
+         * time to time. If teh guest is not dynamically checking for this
+         * via the new pirq_eoi_map mechanism, it must conservatively always
+         * execute the EOI hypercall. In practice, this only really makes a
+         * difference for maskable MSI sources, and if those are supported
+         * then dom0 is probably modern anyway.
+         */
+        irq_status_query.flags |= XENIRQSTAT_needs_eoi;
+        if ( pirq_shared(currd, irq) )
+            irq_status_query.flags |= XENIRQSTAT_shared;
+        ret = __copy_to_guest(arg, &irq_status_query, 1) ? -EFAULT : 0;
+        break;
+    }
+
+    case PHYSDEVOP_map_pirq: {
+        physdev_map_pirq_t map;
+        struct msi_info msi;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&map, arg, 1) != 0 )
+            break;
+
+        switch ( map.type )
+        {
+        case MAP_PIRQ_TYPE_MSI_SEG:
+            map.type = MAP_PIRQ_TYPE_MSI;
+            msi.sbdf.seg = map.bus >> 16;
+            break;
+
+        case MAP_PIRQ_TYPE_MULTI_MSI:
+            if ( map.table_base )
+                return -EINVAL;
+            msi.sbdf.seg = map.bus >> 16;
+            break;
+
+        default:
+            msi.sbdf.seg = 0;
+            break;
+        }
+        msi.sbdf.bus = map.bus;
+        msi.sbdf.devfn = map.devfn;
+        msi.entry_nr = map.entry_nr;
+        msi.table_base = map.table_base;
+        ret = physdev_map_pirq(map.domid, map.type, &map.index, &map.pirq,
+                               &msi);
+
+        if ( map.type == MAP_PIRQ_TYPE_MULTI_MSI )
+            map.entry_nr = msi.entry_nr;
+        if ( __copy_to_guest(arg, &map, 1) )
+            ret = -EFAULT;
+        break;
+    }
+
+    case PHYSDEVOP_unmap_pirq: {
+        struct physdev_unmap_pirq unmap;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&unmap, arg, 1) != 0 )
+            break;
+
+        ret = physdev_unmap_pirq(unmap.domid, unmap.pirq);
+        break;
+    }
+
+    case PHYSDEVOP_apic_read: {
+        struct physdev_apic apic;
+        ret = -EFAULT;
+        if ( copy_from_guest(&apic, arg, 1) != 0 )
+            break;
+        ret = xsm_apic(XSM_PRIV, currd, cmd);
+        if ( ret )
+            break;
+        ret = ioapic_guest_read(apic.apic_physbase, apic.reg, &apic.value);
+        if ( __copy_to_guest(arg, &apic, 1) )
+            ret = -EFAULT;
+        break;
+    }
+
+    case PHYSDEVOP_apic_write: {
+        struct physdev_apic apic;
+        ret = -EFAULT;
+        if ( copy_from_guest(&apic, arg, 1) != 0 )
+            break;
+        ret = xsm_apic(XSM_PRIV, currd, cmd);
+        if ( ret )
+            break;
+        ret = ioapic_guest_write(apic.apic_physbase, apic.reg, apic.value);
+        break;
+    }
+
+    case PHYSDEVOP_alloc_irq_vector: {
+        struct physdev_irq irq_op;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&irq_op, arg, 1) != 0 )
+            break;
+
+        /* Use the APIC check since this dummy hypercall should still only
+         * be called by the domain with access to program the ioapic */
+        ret = xsm_apic(XSM_PRIV, currd, cmd);
+        if ( ret )
+            break;
+
+        /* Vector is only used by hypervisor, and dom0 shouldn't
+           touch it in its world, return irq_op.irq as the vecotr,
+           and make this hypercall dummy, and also defer the vector 
+           allocation when dom0 tries to programe ioapic entry. */
+        irq_op.vector = irq_op.irq;
+        ret = 0;
+        
+        if ( __copy_to_guest(arg, &irq_op, 1) )
+            ret = -EFAULT;
+        break;
+    }
+
+    case PHYSDEVOP_set_iopl: {
+        struct vcpu *curr = current;
+        struct physdev_set_iopl set_iopl;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&set_iopl, arg, 1) != 0 )
+            break;
+        ret = -EINVAL;
+        if ( set_iopl.iopl > 3 )
+            break;
+        ret = 0;
+        curr->arch.pv.iopl = MASK_INSR(set_iopl.iopl, X86_EFLAGS_IOPL);
+        break;
+    }
+
+    case PHYSDEVOP_set_iobitmap: {
+        struct vcpu *curr = current;
+        struct physdev_set_iobitmap set_iobitmap;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&set_iobitmap, arg, 1) != 0 )
+            break;
+        ret = -EINVAL;
+        if ( !guest_handle_okay(set_iobitmap.bitmap, IOBMP_BYTES) ||
+             (set_iobitmap.nr_ports > 65536) )
+            break;
+        ret = 0;
+#ifndef COMPAT
+        curr->arch.pv.iobmp = set_iobitmap.bitmap;
+#else
+        guest_from_compat_handle(curr->arch.pv.iobmp, set_iobitmap.bitmap);
+#endif
+        curr->arch.pv.iobmp_limit = set_iobitmap.nr_ports;
+        break;
+    }
+
+    case PHYSDEVOP_manage_pci_add: {
+        struct physdev_manage_pci manage_pci;
+        ret = -EFAULT;
+        if ( copy_from_guest(&manage_pci, arg, 1) != 0 )
+            break;
+
+        ret = pci_add_device(0, manage_pci.bus, manage_pci.devfn,
+                             NULL, NUMA_NO_NODE);
+        break;
+    }
+
+    case PHYSDEVOP_manage_pci_remove: {
+        struct physdev_manage_pci manage_pci;
+        ret = -EFAULT;
+        if ( copy_from_guest(&manage_pci, arg, 1) != 0 )
+            break;
+
+        ret = pci_remove_device(0, manage_pci.bus, manage_pci.devfn);
+        break;
+    }
+
+    case PHYSDEVOP_manage_pci_add_ext: {
+        struct physdev_manage_pci_ext manage_pci_ext;
+        struct pci_dev_info pdev_info;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&manage_pci_ext, arg, 1) != 0 )
+            break;
+
+        ret = -EINVAL;
+        if ( (manage_pci_ext.is_extfn > 1) || (manage_pci_ext.is_virtfn > 1) )
+            break;
+
+        pdev_info.is_extfn = manage_pci_ext.is_extfn;
+        pdev_info.is_virtfn = manage_pci_ext.is_virtfn;
+        pdev_info.physfn.bus = manage_pci_ext.physfn.bus;
+        pdev_info.physfn.devfn = manage_pci_ext.physfn.devfn;
+        ret = pci_add_device(0, manage_pci_ext.bus,
+                             manage_pci_ext.devfn,
+                             &pdev_info, NUMA_NO_NODE);
+        break;
+    }
+
+    case PHYSDEVOP_prepare_msix:
+    case PHYSDEVOP_release_msix: {
+        struct physdev_pci_device dev;
+
+        if ( copy_from_guest(&dev, arg, 1) )
+            ret = -EFAULT;
+        else
+            ret = xsm_resource_setup_pci(XSM_PRIV,
+                                         (dev.seg << 16) | (dev.bus << 8) |
+                                         dev.devfn) ?:
+                  pci_prepare_msix(dev.seg, dev.bus, dev.devfn,
+                                   cmd != PHYSDEVOP_prepare_msix);
+        break;
+    }
+
+    case PHYSDEVOP_pci_mmcfg_reserved: {
+        struct physdev_pci_mmcfg_reserved info;
+
+        ret = xsm_resource_setup_misc(XSM_PRIV);
+        if ( ret )
+            break;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&info, arg, 1) )
+            break;
+
+        ret = pci_mmcfg_reserved(info.address, info.segment,
+                                 info.start_bus, info.end_bus, info.flags);
+        if ( !ret && has_vpci(currd) && (info.flags & XEN_PCI_MMCFG_RESERVED) )
+        {
+            /*
+             * For HVM (PVH) domains try to add the newly found MMCFG to the
+             * domain.
+             */
+            ret = register_vpci_mmcfg_handler(currd, info.address,
+                                              info.start_bus, info.end_bus,
+                                              info.segment);
+        }
+
+        break;
+    }
+
+    case PHYSDEVOP_restore_msi: {
+        struct physdev_restore_msi restore_msi;
+        struct pci_dev *pdev;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&restore_msi, arg, 1) != 0 )
+            break;
+
+        pcidevs_lock();
+        pdev = pci_get_pdev(NULL,
+                            PCI_SBDF(0, restore_msi.bus, restore_msi.devfn));
+        ret = pdev ? pci_restore_msi_state(pdev) : -ENODEV;
+        pcidevs_unlock();
+        break;
+    }
+
+    case PHYSDEVOP_restore_msi_ext: {
+        struct physdev_pci_device dev;
+        struct pci_dev *pdev;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&dev, arg, 1) != 0 )
+            break;
+
+        pcidevs_lock();
+        pdev = pci_get_pdev(NULL, PCI_SBDF(dev.seg, dev.bus, dev.devfn));
+        ret = pdev ? pci_restore_msi_state(pdev) : -ENODEV;
+        pcidevs_unlock();
+        break;
+    }
+
+    case PHYSDEVOP_setup_gsi: {
+        struct physdev_setup_gsi setup_gsi;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&setup_gsi, arg, 1) != 0 )
+            break;
+        
+        ret = -EINVAL;
+        if ( setup_gsi.gsi < 0 || setup_gsi.gsi >= nr_irqs_gsi )
+            break;
+
+        ret = xsm_resource_setup_gsi(XSM_PRIV, setup_gsi.gsi);
+        if ( ret )
+            break;
+
+        ret = mp_register_gsi(setup_gsi.gsi, setup_gsi.triggering,
+                              setup_gsi.polarity);
+        break; 
+    }
+    case PHYSDEVOP_get_free_pirq: {
+        struct physdev_get_free_pirq out;
+
+        ret = -EFAULT;
+        if ( copy_from_guest(&out, arg, 1) != 0 )
+            break;
+
+        write_lock(&currd->event_lock);
+
+        ret = get_free_pirq(currd, out.type);
+        if ( ret >= 0 )
+        {
+            struct pirq *info = pirq_get_info(currd, ret);
+
+            if ( info )
+                info->arch.irq = PIRQ_ALLOCATED;
+            else
+                ret = -ENOMEM;
+        }
+
+        write_unlock(&currd->event_lock);
+
+        if ( ret >= 0 )
+        {
+            out.pirq = ret;
+            ret = __copy_to_guest(arg, &out, 1) ? -EFAULT : 0;
+        }
+
+        break;
+    }
+
+    case PHYSDEVOP_dbgp_op: {
+        struct physdev_dbgp_op op;
+
+        if ( !is_hardware_domain(currd) )
+            ret = -EPERM;
+        else if ( copy_from_guest(&op, arg, 1) )
+            ret = -EFAULT;
+        else
+            ret = dbgp_op(&op);
+        break;
+    }
+
+    default:
+        ret = pci_physdev_op(cmd, arg);
+        break;
+    }
+
+    return ret;
+}
+
+/* File: arch/x86/setup.c, starting at line 63 */
+static bool __initdata opt_nosmp;
+static unsigned int __initdata max_cpus;
+static int8_t __initdata opt_xen_shstk = -IS_ENABLED(CONFIG_XEN_SHSTK);
+unsigned long __read_mostly xen_phys_start;
+struct cpuinfo_x86 __read_mostly boot_cpu_data = { 0, 0, 0, 0, -1 };
+static const module_t *__initdata initial_images;
+static unsigned int __initdata nr_initial_images;
+static struct e820map __initdata boot_e820;
+void __init noreturn __start_xen(unsigned long mbi_p)
+{
+    const char *memmap_type = NULL;
+    void *bsp_stack;
+    struct cpu_info *info = get_cpu_info(), *bsp_info;
+    multiboot_info_t *mbi;
+    module_t *mod;
+    int i, j, e820_warn = 0, bytes = 0;
+    bool acpi_boot_table_init_done = false, relocated = false;
+    int ret;
+    struct ns16550_defaults ns16550 = {
+        .data_bits = 8,
+        .parity    = 'n',
+        .stop_bits = 1
+    };
+    const char *hypervisor_name;
+    init_shadow_spec_ctrl_state();
+    percpu_init_areas();
+    init_idt_traps();
+    load_system_tables();
+    smp_prepare_boot_cpu();
+    sort_exception_tables();
+    setup_virtual_regions(__start___ex_table, __stop___ex_table);
+    rdmsrl(MSR_EFER, this_cpu(efer));
+    asm volatile ( "mov %%cr4,%0" : "=r" (info->cr4) );
+    enable_nmis();
+    if ( pvh_boot )
+    {
+        ASSERT(mbi_p == 0);
+        pvh_init(&mbi, &mod);
+    }
+    else
+    {
+        mbi = __va(mbi_p);
+        mod = __va(mbi->mods_addr);
+    }
+    loader = (mbi->flags & MBI_LOADERNAME)
+        ? (char *)__va(mbi->boot_loader_name) : "unknown";
+    cmdline = cmdline_cook((mbi->flags & MBI_CMDLINE) ?
+                           __va(mbi->cmdline) : NULL,
+                           loader);
+    if ( (kextra = strstr(cmdline, " -- ")) != NULL )
+    {
+        /*
+         * Options after ' -- ' separator belong to dom0.
+         *  1. Orphan dom0's options from Xen's command line.
+         *  2. Skip all but final leading space from dom0's options.
+         */
+        *kextra = '\0';
+        kextra += 3;
+        while ( kextra[1] == ' ' ) kextra++;
+    }
+    cmdline_parse(cmdline);
+    kexec_early_calculations();
+    hypervisor_name = hypervisor_probe();
+    parse_video_info();
+    ns16550.io_base = 0x3f8;
+    ns16550.irq     = 4;
+    ns16550_init(0, &ns16550);
+    ns16550.io_base = 0x2f8;
+    ns16550.irq     = 3;
+    ns16550_init(1, &ns16550);
+    ehci_dbgp_init();
+    xhci_dbc_uart_init();
+    console_init_preirq();
+    if ( pvh_boot )
+        pvh_print_info();
+    printk("Bootloader: %s\n", loader);
+    printk("Command line: %s\n", cmdline);
+    printk("Xen image load base address: %#lx\n", xen_phys_start);
+    if ( hypervisor_name )
+        printk("Running on %s\n", hypervisor_name);
+    printk("Video information:\n");
+    switch ( vga_console_info.video_type )
+    {
+    case XEN_VGATYPE_TEXT_MODE_3:
+        printk(" VGA is text mode %dx%d, font 8x%d\n",
+               vga_console_info.u.text_mode_3.columns,
+               vga_console_info.u.text_mode_3.rows,
+               vga_console_info.u.text_mode_3.font_height);
+        break;
+    case XEN_VGATYPE_VESA_LFB:
+    case XEN_VGATYPE_EFI_LFB:
+        printk(" VGA is graphics mode %dx%d, %d bpp\n",
+               vga_console_info.u.vesa_lfb.width,
+               vga_console_info.u.vesa_lfb.height,
+               vga_console_info.u.vesa_lfb.bits_per_pixel);
+        break;
+    default:
+        printk(" No VGA detected\n");
+        break;
+    }
+    if ( bootsym(boot_edid_caps) != 0x1313 )
+    {
+        u16 caps = bootsym(boot_edid_caps);
+        printk(" VBE/DDC methods:%s%s%s; ",
+               (caps & 1) ? " V1" : "",
+               (caps & 2) ? " V2" : "",
+               !(caps & 3) ? " none" : "");
+        printk("EDID transfer time: %d seconds\n", caps >> 8);
+        if ( *(u32 *)bootsym(boot_edid_info) == 0x13131313 )
+        {
+            printk(" EDID info not retrieved because ");
+            if ( !(caps & 3) )
+                printk("no DDC retrieval method detected\n");
+            else if ( (caps >> 8) > 5 )
+                printk("takes longer than 5 seconds\n");
+            else
+                printk("of reasons unknown\n");
+        }
+    }
+    printk("Disc information:\n");
+    printk(" Found %d MBR signatures\n",
+           bootsym(boot_mbr_signature_nr));
+    printk(" Found %d EDD information structures\n",
+           bootsym(boot_edd_info_nr));
+    if ( !(mbi->flags & MBI_MODULES) || (mbi->mods_count == 0) )
+        panic("dom0 kernel not specified. Check bootloader configuration\n");
+    if ( mbi->mods_count > sizeof(module_map) * 8 )
+    {
+        mbi->mods_count = sizeof(module_map) * 8;
+        printk("Excessive multiboot modules - using the first %u only\n",
+               mbi->mods_count);
+    }
+    bitmap_fill(module_map, mbi->mods_count);
+    __clear_bit(0, module_map); /* Dom0 kernel is always first */
+    if ( pvh_boot )
+    {
+        /* pvh_init() already filled in e820_raw */
+        memmap_type = "PVH-e820";
+    }
+    else if ( efi_enabled(EFI_LOADER) )
+    {
+        set_pdx_range(xen_phys_start >> PAGE_SHIFT,
+                      (xen_phys_start + BOOTSTRAP_MAP_BASE) >> PAGE_SHIFT);
+
+        /* Clean up boot loader identity mappings. */
+        destroy_xen_mappings(xen_phys_start,
+                             xen_phys_start + BOOTSTRAP_MAP_BASE);
+
+        /* Make boot page tables match non-EFI boot. */
+        l3_bootmap[l3_table_offset(BOOTSTRAP_MAP_BASE)] =
+            l3e_from_paddr(__pa(l2_bootmap), __PAGE_HYPERVISOR);
+
+        memmap_type = loader;
+    }
+    else if ( efi_enabled(EFI_BOOT) )
+        memmap_type = "EFI";
+    else if ( (e820_raw.nr_map = 
+                   copy_bios_e820(e820_raw.map,
+                                  ARRAY_SIZE(e820_raw.map))) != 0 )
+    {
+        memmap_type = "Xen-e820";
+    }
+    else if ( mbi->flags & MBI_MEMMAP )
+    {
+        memmap_type = "Multiboot-e820";
+        while ( bytes < mbi->mmap_length &&
+                e820_raw.nr_map < ARRAY_SIZE(e820_raw.map) )
+        {
+            memory_map_t *map = __va(mbi->mmap_addr + bytes);
+
+            /*
+             * This is a gross workaround for a BIOS bug. Some bootloaders do
+             * not write e820 map entries into pre-zeroed memory. This is
+             * okay if the BIOS fills in all fields of the map entry, but
+             * some broken BIOSes do not bother to write the high word of
+             * the length field if the length is smaller than 4GB. We
+             * detect and fix this by flagging sections below 4GB that
+             * appear to be larger than 4GB in size.
+             */
+            if ( (map->base_addr_high == 0) && (map->length_high != 0) )
+            {
+                if ( !e820_warn )
+                {
+                    printk("WARNING: Buggy e820 map detected and fixed "
+                           "(truncated length fields).\n");
+                    e820_warn = 1;
+                }
+                map->length_high = 0;
+            }
+
+            e820_raw.map[e820_raw.nr_map].addr =
+                ((u64)map->base_addr_high << 32) | (u64)map->base_addr_low;
+            e820_raw.map[e820_raw.nr_map].size =
+                ((u64)map->length_high << 32) | (u64)map->length_low;
+            e820_raw.map[e820_raw.nr_map].type = map->type;
+            e820_raw.nr_map++;
+
+            bytes += map->size + 4;
+        }
+    }
+    else
+        panic("Bootloader provided no memory information\n");
+    early_cpu_init(true);
+    if ( !boot_cpu_has(X86_FEATURE_CET_SS) )
+        opt_xen_shstk = 0;
+    if ( opt_xen_shstk )
+    {
+        /*
+         * Some CPUs suffer from Shadow Stack Fracturing, an issue whereby a
+         * fault/VMExit/etc between setting a Supervisor Busy bit and the
+         * event delivery completing renders the operation non-restartable.
+         * On restart, event delivery will find the Busy bit already set.
+         *
+         * This is a problem on bare metal, but outside of synthetic cases or
+         * a very badly timed #MC, it's not believed to be a problem.  It is a
+         * much bigger problem under virt, because we can VMExit for a number
+         * of legitimate reasons and tickle this bug.
+         *
+         * CPUs with this addressed enumerate CET-SSS to indicate that
+         * supervisor shadow stacks are now safe to use.
+         */
+        bool cpu_has_bug_shstk_fracture =
+            boot_cpu_data.x86_vendor == X86_VENDOR_INTEL &&
+            !boot_cpu_has(X86_FEATURE_CET_SSS);
+
+        /*
+         * On bare metal, assume that Xen won't be impacted by shstk
+         * fracturing problems.  Under virt, be more conservative and disable
+         * shstk by default.
+         */
+        if ( opt_xen_shstk == -1 )
+            opt_xen_shstk =
+                cpu_has_hypervisor ? !cpu_has_bug_shstk_fracture
+                                   : true;
+
+        if ( opt_xen_shstk )
+        {
+            printk("Enabling Supervisor Shadow Stacks\n");
+
+            setup_force_cpu_cap(X86_FEATURE_XEN_SHSTK);
+        }
+    }
+    if ( opt_xen_ibt && boot_cpu_has(X86_FEATURE_CET_IBT) )
+    {
+        printk("Enabling Indirect Branch Tracking\n");
+
+        setup_force_cpu_cap(X86_FEATURE_XEN_IBT);
+
+        if ( efi_enabled(EFI_RS) )
+            printk("  - IBT disabled in UEFI Runtime Services\n");
+
+        /*
+         * Enable IBT now.  Only require the endbr64 on callees, which is
+         * entirely build-time arrangements.
+         */
+        wrmsrl(MSR_S_CET, CET_ENDBR_EN);
+    }
+    if ( cpu_has_xen_shstk || cpu_has_xen_ibt )
+    {
+        set_in_cr4(X86_CR4_CET);
+
+#ifdef CONFIG_PV32
+        if ( opt_pv32 )
+        {
+            opt_pv32 = 0;
+            printk("  - Disabling PV32 due to CET\n");
+        }
+#endif
+    }
+    max_page = raw_max_page = init_e820(memmap_type, &e820_raw);
+    if ( !efi_enabled(EFI_BOOT) && e820_raw.nr_map >= 1 )
+    {
+        /*
+         * Supplement the heuristics in l1tf_calculations() by assuming that
+         * anything referenced in the E820 may be cacheable.
+         */
+        l1tf_safe_maddr =
+            max(l1tf_safe_maddr,
+                ROUNDUP(e820_raw.map[e820_raw.nr_map - 1].addr +
+                        e820_raw.map[e820_raw.nr_map - 1].size, PAGE_SIZE));
+    }
+    memcpy(&boot_e820, &e820, sizeof(e820));
+    nr_pages = 0;
+    for ( i = 0; i < e820.nr_map; i++ )
+        if ( e820.map[i].type == E820_RAM )
+            nr_pages += e820.map[i].size >> PAGE_SHIFT;
+    set_kexec_crash_area_size((u64)nr_pages << PAGE_SHIFT);
+    kexec_reserve_area();
+    initial_images = mod;
+    nr_initial_images = mbi->mods_count;
+    for ( i = 0; !efi_enabled(EFI_LOADER) && i < mbi->mods_count; i++ )
+    {
+        if ( mod[i].mod_start & (PAGE_SIZE - 1) )
+            panic("Bootloader didn't honor module alignment request\n");
+        mod[i].mod_end -= mod[i].mod_start;
+        mod[i].mod_start >>= PAGE_SHIFT;
+        mod[i].reserved = 0;
+    }
+    early_microcode_init(module_map, mbi);
+    if ( xen_phys_start )
+    {
+        relocated = true;
+
+        /*
+         * This needs to remain in sync with xen_in_range() and the
+         * respective reserve_e820_ram() invocation below. No need to
+         * query efi_boot_mem_unused() here, though.
+         */
+        mod[mbi->mods_count].mod_start = virt_to_mfn(_stext);
+        mod[mbi->mods_count].mod_end = __2M_rwdata_end - _stext;
+    }
+    modules_headroom = bzimage_headroom(bootstrap_map(mod), mod->mod_end);
+    bootstrap_map(NULL);
+    for ( i = boot_e820.nr_map-1; i >= 0; i-- )
+    {
+        uint64_t s, e, mask = (1UL << L2_PAGETABLE_SHIFT) - 1;
+        uint64_t end, limit = ARRAY_SIZE(l2_directmap) << L2_PAGETABLE_SHIFT;
+
+        if ( boot_e820.map[i].type != E820_RAM )
+            continue;
+
+        /* Superpage-aligned chunks from PREBUILT_MAP_LIMIT. */
+        s = (boot_e820.map[i].addr + mask) & ~mask;
+        e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+        s = max_t(uint64_t, s, PREBUILT_MAP_LIMIT);
+        if ( s >= e )
+            continue;
+
+        if ( s < limit )
+        {
+            end = min(e, limit);
+            set_pdx_range(s >> PAGE_SHIFT, end >> PAGE_SHIFT);
+            map_pages_to_xen((unsigned long)__va(s), maddr_to_mfn(s),
+                             PFN_DOWN(end - s), PAGE_HYPERVISOR);
+        }
+
+        if ( e > min(HYPERVISOR_VIRT_END - DIRECTMAP_VIRT_START,
+                     1UL << (PAGE_SHIFT + 32)) )
+            e = min(HYPERVISOR_VIRT_END - DIRECTMAP_VIRT_START,
+                    1UL << (PAGE_SHIFT + 32));
+#define reloc_size ((__pa(__2M_rwdata_end) + mask) & ~mask)
+        /* Is the region suitable for relocating Xen? */
+        if ( !xen_phys_start && e <= limit )
+        {
+            /* Don't overlap with modules. */
+            end = consider_modules(s, e, reloc_size + mask,
+                                   mod, mbi->mods_count, -1);
+            end &= ~mask;
+        }
+        else
+            end = 0;
+
+        /*
+         * Is the region size greater than zero and does it begin
+         * at or above the end of current Xen image placement?
+         */
+        if ( (end > s) && (end - reloc_size + XEN_IMG_OFFSET >= __pa(_end)) )
+        {
+            /* Select relocation address. */
+            xen_phys_start = end - reloc_size;
+            e = xen_phys_start + XEN_IMG_OFFSET;
+            bootsym(trampoline_xen_phys_start) = xen_phys_start;
+
+            move_xen();
+        }
+
+        /* Is the region suitable for relocating the multiboot modules? */
+        for ( j = mbi->mods_count - 1; j >= 0; j-- )
+        {
+            unsigned long headroom = j ? 0 : modules_headroom;
+            unsigned long size = PAGE_ALIGN(headroom + mod[j].mod_end);
+
+            if ( mod[j].reserved )
+                continue;
+
+            /* Don't overlap with other modules (or Xen itself). */
+            end = consider_modules(s, e, size, mod,
+                                   mbi->mods_count + relocated, j);
+
+            if ( highmem_start && end > highmem_start )
+                continue;
+
+            if ( s < end &&
+                 (headroom ||
+                  ((end - size) >> PAGE_SHIFT) > mod[j].mod_start) )
+            {
+                move_memory(end - size + headroom,
+                            (uint64_t)mod[j].mod_start << PAGE_SHIFT,
+                            mod[j].mod_end);
+                mod[j].mod_start = (end - size) >> PAGE_SHIFT;
+                mod[j].mod_end += headroom;
+                mod[j].reserved = 1;
+            }
+        }
+
+#ifdef CONFIG_KEXEC
+        /*
+         * Looking backwards from the crash area limit, find a large
+         * enough range that does not overlap with modules.
+         */
+        while ( !kexec_crash_area.start )
+        {
+            /* Don't overlap with modules (or Xen itself). */
+            e = consider_modules(s, e, PAGE_ALIGN(kexec_crash_area.size), mod,
+                                 mbi->mods_count + relocated, -1);
+            if ( s >= e )
+                break;
+            if ( e > kexec_crash_area_limit )
+            {
+                e = kexec_crash_area_limit & PAGE_MASK;
+                continue;
+            }
+            kexec_crash_area.start = (e - kexec_crash_area.size) & PAGE_MASK;
+        }
+#endif
+    }
+    if ( modules_headroom && !mod->reserved )
+        panic("Not enough memory to relocate the dom0 kernel image\n");
+    for ( i = 0; i < mbi->mods_count; ++i )
+    {
+        uint64_t s = (uint64_t)mod[i].mod_start << PAGE_SHIFT;
+
+        reserve_e820_ram(&boot_e820, s, s + PAGE_ALIGN(mod[i].mod_end));
+    }
+    if ( !xen_phys_start )
+        panic("Not enough memory to relocate Xen\n");
+    if ( using_2M_mapping() )
+        efi_boot_mem_unused(NULL, NULL);
+    if ( efi_boot_mem_unused(&eb_start, &eb_end) )
+    {
+        reserve_e820_ram(&boot_e820, __pa(_stext), __pa(eb_start));
+        reserve_e820_ram(&boot_e820, __pa(eb_end), __pa(__2M_rwdata_end));
+    }
+    else
+        reserve_e820_ram(&boot_e820, __pa(_stext), __pa(__2M_rwdata_end));
+    kexec_reserve_area();
+    setup_max_pdx(raw_max_page);
+    if ( highmem_start )
+        xenheap_max_mfn(PFN_DOWN(highmem_start - 1));
+    for ( i = 0; i < boot_e820.nr_map; i++ )
+    {
+        uint64_t s, e, mask = PAGE_SIZE - 1;
+        uint64_t map_s, map_e;
+
+        if ( boot_e820.map[i].type != E820_RAM )
+            continue;
+
+        /* Only page alignment required now. */
+        s = (boot_e820.map[i].addr + mask) & ~mask;
+        e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+        s = max_t(uint64_t, s, 1<<20);
+        if ( s >= e )
+            continue;
+
+        if ( !acpi_boot_table_init_done &&
+             s >= (1ULL << 32) &&
+             !acpi_boot_table_init() )
+        {
+            acpi_boot_table_init_done = true;
+            srat_parse_regions(s);
+            setup_max_pdx(raw_max_page);
+        }
+
+        if ( pfn_to_pdx((e - 1) >> PAGE_SHIFT) >= max_pdx )
+        {
+            if ( pfn_to_pdx(s >> PAGE_SHIFT) >= max_pdx )
+            {
+                for ( j = i - 1; ; --j )
+                {
+                    if ( boot_e820.map[j].type == E820_RAM )
+                        break;
+                    ASSERT(j);
+                }
+                map_e = boot_e820.map[j].addr + boot_e820.map[j].size;
+                for ( j = 0; j < mbi->mods_count; ++j )
+                {
+                    uint64_t end = pfn_to_paddr(mod[j].mod_start) +
+                                   mod[j].mod_end;
+
+                    if ( map_e < end )
+                        map_e = end;
+                }
+                if ( PFN_UP(map_e) < max_page )
+                {
+                    max_page = PFN_UP(map_e);
+                    max_pdx = pfn_to_pdx(max_page - 1) + 1;
+                }
+                printk(XENLOG_WARNING "Ignoring inaccessible memory range"
+                                      " %013"PRIx64"-%013"PRIx64"\n",
+                       s, e);
+                continue;
+            }
+            map_e = e;
+            e = (pdx_to_pfn(max_pdx - 1) + 1ULL) << PAGE_SHIFT;
+            printk(XENLOG_WARNING "Ignoring inaccessible memory range"
+                                  " %013"PRIx64"-%013"PRIx64"\n",
+                   e, map_e);
+        }
+
+        set_pdx_range(s >> PAGE_SHIFT, e >> PAGE_SHIFT);
+
+        /* Need to create mappings above PREBUILT_MAP_LIMIT. */
+        map_s = max_t(uint64_t, s, PREBUILT_MAP_LIMIT);
+        map_e = min_t(uint64_t, e,
+                      ARRAY_SIZE(l2_directmap) << L2_PAGETABLE_SHIFT);
+
+        /* Pass mapped memory to allocator /before/ creating new mappings. */
+        init_boot_pages(s, min(map_s, e));
+        s = map_s;
+        if ( s < map_e )
+        {
+            mask = (1UL << L2_PAGETABLE_SHIFT) - 1;
+            map_s = (s + mask) & ~mask;
+            map_e &= ~mask;
+            init_boot_pages(map_s, map_e);
+        }
+
+        if ( map_s > map_e )
+            map_s = map_e = s;
+
+        /* Create new mappings /before/ passing memory to the allocator. */
+        if ( map_e < e )
+        {
+            uint64_t limit = __pa(HYPERVISOR_VIRT_END - 1) + 1;
+            uint64_t end = min(e, limit);
+
+            if ( map_e < end )
+            {
+                map_pages_to_xen((unsigned long)__va(map_e), maddr_to_mfn(map_e),
+                                 PFN_DOWN(end - map_e), PAGE_HYPERVISOR);
+                init_boot_pages(map_e, end);
+                map_e = end;
+            }
+        }
+        if ( map_e < e )
+        {
+            /* This range must not be passed to the boot allocator and
+             * must also not be mapped with _PAGE_GLOBAL. */
+            map_pages_to_xen((unsigned long)__va(map_e), maddr_to_mfn(map_e),
+                             PFN_DOWN(e - map_e), __PAGE_HYPERVISOR_RW);
+        }
+        if ( s < map_s )
+        {
+            map_pages_to_xen((unsigned long)__va(s), maddr_to_mfn(s),
+                             PFN_DOWN(map_s - s), PAGE_HYPERVISOR);
+            init_boot_pages(s, map_s);
+        }
+    }
+    for ( i = 0; i < mbi->mods_count; ++i )
+    {
+        set_pdx_range(mod[i].mod_start,
+                      mod[i].mod_start + PFN_UP(mod[i].mod_end));
+        map_pages_to_xen((unsigned long)mfn_to_virt(mod[i].mod_start),
+                         _mfn(mod[i].mod_start),
+                         PFN_UP(mod[i].mod_end), PAGE_HYPERVISOR);
+    }
+    if ( kexec_crash_area.size )
+    {
+        unsigned long s = PFN_DOWN(kexec_crash_area.start);
+        unsigned long e = min(s + PFN_UP(kexec_crash_area.size),
+                              PFN_UP(__pa(HYPERVISOR_VIRT_END - 1)));
+
+        if ( e > s ) 
+            map_pages_to_xen((unsigned long)__va(kexec_crash_area.start),
+                             _mfn(s), e - s, PAGE_HYPERVISOR);
+    }
+    modify_xen_mappings((unsigned long)&_start,
+                        (unsigned long)&__2M_text_end,
+                        PAGE_HYPERVISOR_RX);
+    modify_xen_mappings((unsigned long)&__ro_after_init_start,
+                        (unsigned long)&__ro_after_init_end,
+                        PAGE_HYPERVISOR_RW);
+    modify_xen_mappings((unsigned long)&__ro_after_init_end,
+                        (unsigned long)&__2M_rodata_end,
+                        PAGE_HYPERVISOR_RO);
+    modify_xen_mappings((unsigned long)&__2M_rwdata_start,
+                        (unsigned long)&__2M_rwdata_end,
+                        PAGE_HYPERVISOR_RW);
+    if ( !using_2M_mapping() )
+        /* Drop the remaining mappings in the shattered superpage. */
+        destroy_xen_mappings((unsigned long)&__2M_rwdata_end,
+                             ROUNDUP((unsigned long)&__2M_rwdata_end, MB(2)));
+    modify_xen_mappings((unsigned long)__va(__pa(_start)),
+                        (unsigned long)__va(__pa(__2M_rodata_end)),
+                        PAGE_HYPERVISOR_RO);
+    nr_pages = 0;
+    for ( i = 0; i < e820.nr_map; i++ )
+        if ( e820.map[i].type == E820_RAM )
+            nr_pages += e820.map[i].size >> PAGE_SHIFT;
+    printk("System RAM: %luMB (%lukB)\n",
+           nr_pages >> (20 - PAGE_SHIFT),
+           nr_pages << (PAGE_SHIFT - 10));
+    total_pages = nr_pages;
+    init_frametable();
+    if ( !acpi_boot_table_init_done )
+        acpi_boot_table_init();
+    acpi_numa_init();
+    numa_initmem_init(0, raw_max_page);
+    if ( max_page - 1 > virt_to_mfn(HYPERVISOR_VIRT_END - 1) )
+    {
+        unsigned long limit = virt_to_mfn(HYPERVISOR_VIRT_END - 1);
+        uint64_t mask = PAGE_SIZE - 1;
+
+        if ( !highmem_start )
+            xenheap_max_mfn(limit);
+
+        end_boot_allocator();
+
+        /* Pass the remaining memory to the allocator. */
+        for ( i = 0; i < boot_e820.nr_map; i++ )
+        {
+            uint64_t s, e;
+
+            if ( boot_e820.map[i].type != E820_RAM )
+                continue;
+            s = (boot_e820.map[i].addr + mask) & ~mask;
+            e = (boot_e820.map[i].addr + boot_e820.map[i].size) & ~mask;
+            if ( PFN_DOWN(e) <= limit )
+                continue;
+            if ( PFN_DOWN(s) <= limit )
+                s = pfn_to_paddr(limit + 1);
+            init_domheap_pages(s, e);
+        }
+    }
+    else
+        end_boot_allocator();
+    system_state = SYS_STATE_boot;
+    vm_init();
+    bsp_stack = cpu_alloc_stack(0);
+    if ( !bsp_stack )
+        panic("No memory for BSP stack\n");
+    console_init_ring();
+    vesa_init();
+    tasklet_subsys_init();
+    paging_init();
+    tboot_probe();
+    open_softirq(NEW_TLBFLUSH_CLOCK_PERIOD_SOFTIRQ, new_tlbflush_clock_period);
+    if ( opt_watchdog ) 
+        nmi_watchdog = NMI_LOCAL_APIC;
+    find_smp_config();
+    dmi_scan_machine();
+    mmio_ro_ranges = rangeset_new(NULL, "r/o mmio ranges",
+                                  RANGESETF_prettyprint_hex);
+    xsm_multiboot_init(module_map, mbi);
+    setup_system_domains();
+    acpi_iommu_init();
+    generic_apic_probe();
+    acpi_boot_init();
+    if ( smp_found_config )
+        get_smp_config();
+    if ( pv_shim )
+    {
+        opt_nosmp = false;
+        max_cpus = 0;
+    }
+    if ( opt_nosmp )
+    {
+        max_cpus = 0;
+        set_nr_cpu_ids(1);
+    }
+    else
+    {
+        set_nr_cpu_ids(max_cpus);
+        if ( !max_cpus )
+            max_cpus = nr_cpu_ids;
+    }
+    if ( hypervisor_name )
+        hypervisor_setup();
+    zap_low_mappings();
+    init_apic_mappings();
+    normalise_cpu_order();
+    init_cpu_to_node();
+    x2apic_bsp_setup();
+    ret = init_irq_data();
+    if ( ret < 0 )
+        panic("Error %d setting up IRQ data\n", ret);
+    console_init_irq();
+    init_IRQ();
+}
+
+/* File: arch/x86/smpboot.c, starting at line 41 */
+unsigned long __read_mostly trampoline_phys;
+DEFINE_PER_CPU_READ_MOSTLY(cpumask_var_t, scratch_cpumask);
+cpumask_t cpu_online_map __read_mostly;
+
+/* File: arch/x86/traps.c, starting at line 92 */
+DEFINE_PER_CPU(uint64_t, efer);
+
+/* File: common/cpu.c, starting at line 9 */
+unsigned int __read_mostly nr_cpu_ids = NR_CPUS;
+const cpumask_t cpumask_all = {
+    .bits[0 ... (BITS_TO_LONGS(NR_CPUS) - 1)] = ~0UL
+};
+
+/* File: common/domain.c, starting at line 59 */
+DEFINE_RCU_READ_LOCK(domlist_read_lock);
+struct domain *hardware_domain __read_mostly;
+struct domain *rcu_lock_domain_by_id(domid_t dom)
+{
+    struct domain *d;
+
+    rcu_read_lock(&domlist_read_lock);
+
+    d = domid_to_domain(dom);
+    if ( d )
+        rcu_lock_domain(d);
+
+    rcu_read_unlock(&domlist_read_lock);
+
+    return d;
+}
+
+/* File: common/irq.c, starting at line 4 */
+int init_one_irq_desc(struct irq_desc *desc)
+{
+    int err;
+    if (irq_desc_initialized(desc))
+        return 0;
+    if ( !alloc_cpumask_var(&desc->affinity) )
+        return -ENOMEM;
+    desc->status = IRQ_DISABLED;
+    desc->handler = &no_irq_type;
+    spin_lock_init(&desc->lock);
+    cpumask_setall(desc->affinity);
+    INIT_LIST_HEAD(&desc->rl_link);
+    err = arch_init_one_irq_desc(desc);
+    if ( err )
+    {
+        free_cpumask_var(desc->affinity);
+        desc->handler = NULL;
+    }
+    return err;
+}
+
+/* File: common/kernel.c, starting at line 29 */
+enum system_state system_state = SYS_STATE_early_boot;
+
+/* File: common/kexec.c, starting at line 65 */
+xen_kexec_reserve_t kexec_crash_area;
+paddr_t __initdata kexec_crash_area_limit = ~(paddr_t)0;
+
+/* File: common/page_alloc.c, starting at line 165 */
+unsigned long __read_mostly max_page;
+unsigned long __read_mostly total_pages;
+
+/* File: common/pdx.c, starting at line 27 */
+unsigned long __read_mostly max_pdx;
+
+/* File: common/radix-tree.c, starting at line 274 */
+void *radix_tree_lookup(struct radix_tree_root *root, unsigned long index)
+{
+	return radix_tree_lookup_element(root, index, 0);
+}
+
+/* File: drivers/char/ns16550.c, starting at line 411 */
+static void __init cf_check ns16550_init_postirq(struct serial_port *port)
+{
+    struct ns16550 *uart = port->uart;
+    if ( uart->irq < 0 )
+        return;
+    serial_async_transmit(port);
+    init_timer(&uart->timer, ns16550_poll, port, 0);
+    init_timer(&uart->resume_timer, ns16550_delayed_resume, port, 0);
+    bits = uart->data_bits + uart->stop_bits + !!uart->parity;
+    uart->timeout_ms = max_t(
+        unsigned int, 1, (bits * uart->fifo_size * 1000) / uart->baud);
+    if ( uart->bar || uart->ps_bdf_enable )
+    {
+        if ( uart->param && uart->param->mmio &&
+             rangeset_add_range(mmio_ro_ranges, PFN_DOWN(uart->io_base),
+                                PFN_UP(uart->io_base + uart->io_size) - 1) )
+            printk(XENLOG_INFO "Error while adding MMIO range of device to mmio_ro_ranges\n");
+
+        if ( pci_ro_device(0, uart->ps_bdf[0],
+                           PCI_DEVFN(uart->ps_bdf[1], uart->ps_bdf[2])) )
+            printk(XENLOG_INFO "Could not mark config space of %02x:%02x.%u read-only.\n",
+                   uart->ps_bdf[0], uart->ps_bdf[1],
+                   uart->ps_bdf[2]);
+
+        if ( uart->msi )
+        {
+            struct msi_info msi = {
+                .sbdf = PCI_SBDF(0, uart->ps_bdf[0], uart->ps_bdf[1],
+                                 uart->ps_bdf[2]),
+                .irq = rc = uart->irq,
+                .entry_nr = 1
+            };
+
+            if ( rc > 0 )
+            {
+                struct msi_desc *msi_desc = NULL;
+
+                pcidevs_lock();
+
+                rc = pci_enable_msi(&msi, &msi_desc);
+                if ( !rc )
+                {
+                    struct irq_desc *desc = irq_to_desc(msi.irq);
+                    unsigned long flags;
+
+                    spin_lock_irqsave(&desc->lock, flags);
+                    rc = setup_msi_irq(desc, msi_desc);
+                    spin_unlock_irqrestore(&desc->lock, flags);
+                    if ( rc )
+                        pci_disable_msi(msi_desc);
+                }
+
+                pcidevs_unlock();
+
+                if ( rc )
+                {
+                    uart->irq = 0;
+                    if ( msi_desc )
+                        msi_free_irq(msi_desc);
+                    else
+                        destroy_irq(msi.irq);
+                }
+            }
+
+            if ( rc )
+                printk(XENLOG_WARNING
+                       "MSI setup failed (%d) for %02x:%02x.%o\n",
+                       rc, uart->ps_bdf[0], uart->ps_bdf[1], uart->ps_bdf[2]);
+        }
+    }
+}
+
+/* File: drivers/passthrough/amd/iommu_init.c, starting at line 26 */
+static int __initdata nr_amd_iommus;
+static bool __initdata pci_init;
+unsigned int __read_mostly ivrs_bdf_entries;
+LIST_HEAD_READ_MOSTLY(amd_iommu_head);
+static void cf_check iommu_msi_mask(struct irq_desc *desc)
+{
+}
+static hw_irq_controller iommu_msi_type = {
+    .typename = "AMD-IOMMU-MSI",
+    .startup = iommu_msi_startup,
+    .shutdown = iommu_msi_mask,
+    .enable = iommu_msi_unmask,
+    .disable = iommu_msi_mask,
+    .ack = iommu_msi_mask,
+    .end = iommu_msi_end,
+    .set_affinity = set_msi_affinity,
+};
+#define iommu_maskable_msi_ack ack_nonmaskable_msi_irq
+#define iommu_maskable_msi_end end_nonmaskable_irq
+static hw_irq_controller iommu_maskable_msi_type = {
+    .typename = "IOMMU-M-MSI",
+    .startup = iommu_maskable_msi_startup,
+    .shutdown = iommu_maskable_msi_shutdown,
+    .enable = unmask_msi_irq,
+    .disable = mask_msi_irq,
+    .ack = iommu_maskable_msi_ack,
+    .end = iommu_maskable_msi_end,
+    .set_affinity = set_msi_affinity,
+};
+static hw_irq_controller iommu_x2apic_type = {
+    .typename     = "IOMMU-x2APIC",
+    .startup      = irq_startup_none,
+    .shutdown     = irq_shutdown_none,
+    .enable       = irq_enable_none,
+    .disable      = irq_disable_none,
+    .ack          = ack_nonmaskable_msi_irq,
+    .end          = end_nonmaskable_irq,
+    .set_affinity = set_x2apic_affinity,
+};
+static bool __init set_iommu_interrupt_handler(struct amd_iommu *iommu)
+{
+    irq = create_irq(NUMA_NO_NODE, false);
+    if ( irq <= 0 )
+    {
+        dprintk(XENLOG_ERR, "IOMMU: no irqs\n");
+        return 0;
+    }
+    pcidevs_lock();
+    iommu->msi.dev = pci_get_pdev(NULL, PCI_SBDF(iommu->seg, iommu->bdf));
+    pcidevs_unlock();
+    if ( !iommu->msi.dev )
+    {
+        AMD_IOMMU_WARN("no pdev for %pp\n",
+                       &PCI_SBDF(iommu->seg, iommu->bdf));
+        return 0;
+    }
+    if ( iommu->ctrl.int_cap_xt_en )
+    {
+        struct irq_desc *desc = irq_to_desc(irq);
+
+        iommu->msi.msi_attrib.pos = MSI_TYPE_IOMMU;
+        iommu->msi.msi_attrib.maskbit = 0;
+        iommu->msi.msi_attrib.is_64 = 1;
+
+        desc->msi_desc = &iommu->msi;
+        desc->handler = &iommu_x2apic_type;
+
+        ret = 0;
+    }
+    else
+    {
+        hw_irq_controller *handler;
+        u16 control;
+
+        control = pci_conf_read16(PCI_SBDF(iommu->seg, iommu->bdf),
+                                  iommu->msi.msi_attrib.pos + PCI_MSI_FLAGS);
+
+        iommu->msi.msi.nvec = 1;
+        if ( is_mask_bit_support(control) )
+        {
+            iommu->msi.msi_attrib.maskbit = 1;
+            iommu->msi.msi.mpos = msi_mask_bits_reg(iommu->msi.msi_attrib.pos,
+                                                    is_64bit_address(control));
+            handler = &iommu_maskable_msi_type;
+        }
+        else
+            handler = &iommu_msi_type;
+
+        ret = __setup_msi_irq(irq_to_desc(irq), &iommu->msi, handler);
+    }
+    if ( !ret )
+        ret = request_irq(irq, 0, iommu_interrupt_handler, "amd_iommu", iommu);
+    if ( ret )
+    {
+        destroy_irq(irq);
+        AMD_IOMMU_ERROR("can't request irq\n");
+        return 0;
+    }
+    return 1;
+}
+static int __init amd_iommu_init_one(struct amd_iommu *iommu, bool intr)
+{
+    const struct ivrs_mappings *ivrs_mappings;
+
+    if ( allocate_cmd_buffer(iommu) == NULL )
+        goto error_out;
+
+    if ( allocate_event_log(iommu) == NULL )
+        goto error_out;
+
+    if ( iommu->features.flds.ppr_sup && !allocate_ppr_log(iommu) )
+        goto error_out;
+
+    if ( intr && !set_iommu_interrupt_handler(iommu) )
+        goto error_out;
+
+    /* Make sure that the device table has been successfully allocated. */
+    ivrs_mappings = get_ivrs_mappings(iommu->seg);
+    if ( !IVRS_MAPPINGS_DEVTAB(ivrs_mappings) )
+        goto error_out;
+
+    iommu->dev_table.alloc_size = dt_alloc_size();
+    iommu->dev_table.entries = iommu->dev_table.alloc_size /
+                               IOMMU_DEV_TABLE_ENTRY_SIZE;
+    iommu->dev_table.buffer = IVRS_MAPPINGS_DEVTAB(ivrs_mappings);
+
+    enable_iommu(iommu);
+    printk("AMD-Vi: IOMMU %d Enabled.\n", nr_amd_iommus );
+    nr_amd_iommus++;
+
+    return 0;
+
+error_out:
+    return -ENODEV;
+}
+int __init amd_iommu_init_late(void)
+{
+    struct amd_iommu *iommu;
+    int rc = 0;
+    pci_init = true;
+    if ( iommu_intremap )
+        rc = iterate_ivrs_mappings(amd_iommu_setup_device_table);
+    for_each_amd_iommu ( iommu )
+    {
+        struct irq_desc *desc;
+
+        if ( !set_iommu_interrupt_handler(iommu) )
+        {
+            rc = -EIO;
+            break;
+        }
+
+        desc = irq_to_desc(iommu->msi.irq);
+
+        spin_lock(&desc->lock);
+        ASSERT(iommu->ctrl.int_cap_xt_en);
+        set_x2apic_affinity(desc, &cpu_online_map);
+        spin_unlock(&desc->lock);
+
+        set_iommu_event_log_control(iommu, IOMMU_CONTROL_ENABLED);
+
+        if ( iommu->features.flds.ppr_sup )
+            set_iommu_ppr_log_control(iommu, IOMMU_CONTROL_ENABLED);
+    }
+}
+
+/* File: drivers/passthrough/iommu.c, starting at line 28 */
+bool __initdata iommu_enable = 1;
+bool __read_mostly iommu_enabled;
+bool __read_mostly iommu_hwdom_passthrough;
+bool __read_mostly iommu_hap_pt_share = true;
+
+/* File: drivers/passthrough/vtd/dmar.c, starting at line 46 */
+LIST_HEAD_READ_MOSTLY(acpi_drhd_units);
+static LIST_HEAD_READ_MOSTLY(acpi_rhsa_units);
+struct acpi_rhsa_unit *drhd_to_rhsa(const struct acpi_drhd_unit *drhd)
+{
+    struct acpi_rhsa_unit *rhsa;
+
+    if ( drhd == NULL )
+        return NULL;
+
+    list_for_each_entry ( rhsa, &acpi_rhsa_units, list )
+    {
+        if ( rhsa->address == drhd->address )
+            return rhsa;
+    }
+    return NULL;
+}
+
+/* File: drivers/passthrough/vtd/iommu.c, starting at line 58 */
+bool __read_mostly iommu_qinval = true;
+bool __read_mostly iommu_snoop = true;
+static unsigned int __read_mostly nr_iommus;
+static struct tasklet vtd_fault_tasklet;
+static void cf_check dma_msi_mask(struct irq_desc *desc)
+{
+}
+static hw_irq_controller dma_msi_type = {
+    .typename = "DMA_MSI",
+    .startup = dma_msi_startup,
+    .shutdown = dma_msi_mask,
+    .enable = dma_msi_unmask,
+    .disable = dma_msi_mask,
+    .ack = dma_msi_ack,
+    .end = dma_msi_end,
+    .set_affinity = dma_msi_set_affinity,
+};
+static int __init iommu_set_interrupt(struct acpi_drhd_unit *drhd)
+{
+    struct acpi_rhsa_unit *rhsa = drhd_to_rhsa(drhd);
+    struct vtd_iommu *iommu = drhd->iommu;
+    struct irq_desc *desc;
+    irq = create_irq(rhsa ? pxm_to_node(rhsa->proximity_domain)
+                          : NUMA_NO_NODE,
+                     false);
+    if ( irq <= 0 )
+    {
+        dprintk(XENLOG_ERR VTDPREFIX, "IOMMU: no irq available!\n");
+        return -EINVAL;
+    }
+    desc = irq_to_desc(irq);
+    desc->handler = &dma_msi_type;
+    ret = request_irq(irq, 0, iommu_page_fault, "dmar", iommu);
+    if ( ret )
+    {
+        desc->handler = &no_irq_type;
+        destroy_irq(irq);
+        dprintk(XENLOG_ERR VTDPREFIX, "IOMMU: can't request irq\n");
+        return ret;
+    }
+    iommu->msi.msi_attrib.maskbit = 1;
+    iommu->msi.msi_attrib.is_64 = 1;
+    return 0;
+}
+void __init iommu_free(struct acpi_drhd_unit *drhd)
+{
+    struct vtd_iommu *iommu = drhd->iommu;
+    if ( iommu == NULL )
+        return;
+    drhd->iommu = NULL;
+    if ( iommu->root_maddr != 0 )
+    {
+        free_pgtable_maddr(iommu->root_maddr);
+        iommu->root_maddr = 0;
+    }
+    if ( iommu->reg )
+        iounmap(iommu->reg);
+    xfree(iommu->domid_bitmap);
+    xfree(iommu->domid_map);
+    xfree(iommu->pseudo_domid_map);
+    if ( iommu->msi.irq >= 0 )
+        destroy_irq(iommu->msi.irq);
+}
+static int __init cf_check vtd_setup(void)
+{
+    struct acpi_drhd_unit *drhd;
+    struct vtd_iommu *iommu;
+    unsigned int large_sizes = iommu_superpages ? PAGE_SIZE_2M | PAGE_SIZE_1G : 0;
+    int ret;
+    bool reg_inval_supported = true;
+
+    if ( list_empty(&acpi_drhd_units) )
+    {
+        ret = -ENODEV;
+        goto error;
+    }
+
+    if ( unlikely(acpi_gbl_FADT.boot_flags & ACPI_FADT_NO_MSI) )
+    {
+        ret = -EPERM;
+        goto error;
+    }
+
+    platform_quirks_init();
+    if ( !iommu_enable )
+    {
+        ret = -ENODEV;
+        goto error;
+    }
+
+    iommu_state = xmalloc_array(struct iommu_state, nr_iommus);
+    if ( !iommu_state )
+    {
+        ret = -ENOMEM;
+        goto error;
+    }
+
+    /* We enable the following features only if they are supported by all VT-d
+     * engines: Snoop Control, DMA passthrough, Register-based Invalidation,
+     * Queued Invalidation, Interrupt Remapping, and Posted Interrupt.
+     */
+    for_each_drhd_unit ( drhd )
+    {
+        iommu = drhd->iommu;
+
+        printk("Intel VT-d iommu %u supported page sizes: 4kB%s%s\n",
+               iommu->index,
+               cap_sps_2mb(iommu->cap) ? ", 2MB" : "",
+               cap_sps_1gb(iommu->cap) ? ", 1GB" : "");
+
+        if ( !cap_sps_2mb(iommu->cap) )
+            large_sizes &= ~PAGE_SIZE_2M;
+        if ( !cap_sps_1gb(iommu->cap) )
+            large_sizes &= ~PAGE_SIZE_1G;
+
+#ifndef iommu_snoop
+        if ( iommu_snoop && !ecap_snp_ctl(iommu->ecap) )
+            iommu_snoop = false;
+#endif
+
+        if ( iommu_hwdom_passthrough && !ecap_pass_thru(iommu->ecap) )
+            iommu_hwdom_passthrough = false;
+
+        if ( iommu_qinval && !ecap_queued_inval(iommu->ecap) )
+            iommu_qinval = 0;
+
+        if ( !has_register_based_invalidation(iommu) )
+            reg_inval_supported = false;
+
+        if ( iommu_intremap && !ecap_intr_remap(iommu->ecap) )
+            iommu_intremap = iommu_intremap_off;
+
+#ifndef iommu_intpost
+        /*
+         * We cannot use posted interrupt if X86_FEATURE_CX16 is
+         * not supported, since we count on this feature to
+         * atomically update 16-byte IRTE in posted format.
+         */
+        if ( !cap_intr_post(iommu->cap) || !iommu_intremap || !cpu_has_cx16 )
+            iommu_intpost = false;
+#endif
+
+        if ( !vtd_ept_page_compatible(iommu) )
+            clear_iommu_hap_pt_share();
+
+        ret = iommu_set_interrupt(drhd);
+        if ( ret )
+        {
+            dprintk(XENLOG_ERR VTDPREFIX, "IOMMU: interrupt setup failed\n");
+            goto error;
+        }
+    }
+
+    softirq_tasklet_init(&vtd_fault_tasklet, do_iommu_page_fault, NULL);
+
+    if ( !iommu_qinval && !reg_inval_supported )
+    {
+        dprintk(XENLOG_ERR VTDPREFIX, "No available invalidation interface\n");
+        ret = -ENODEV;
+        goto error;
+    }
+
+    if ( !iommu_qinval && iommu_intremap )
+    {
+        iommu_intremap = iommu_intremap_off;
+        dprintk(XENLOG_WARNING VTDPREFIX, "Interrupt Remapping disabled "
+            "since Queued Invalidation isn't supported or enabled.\n");
+    }
+
+#define P(p,s) printk("Intel VT-d %s %senabled.\n", s, (p)? "" : "not ")
+#ifndef iommu_snoop
+    P(iommu_snoop, "Snoop Control");
+#endif
+    P(iommu_hwdom_passthrough, "Dom0 DMA Passthrough");
+    P(iommu_qinval, "Queued Invalidation");
+    P(iommu_intremap, "Interrupt Remapping");
+#ifndef iommu_intpost
+    P(iommu_intpost, "Posted Interrupt");
+#endif
+    P(iommu_hap_pt_share, "Shared EPT tables");
+#undef P
+
+    ret = init_vtd_hw(false);
+    if ( ret )
+        goto error;
+
+    ASSERT(iommu_ops.page_sizes == PAGE_SIZE_4K);
+    iommu_ops.page_sizes |= large_sizes;
+
+    register_keyhandler('V', vtd_dump_iommu_info, "dump iommu info", 1);
+
+    return 0;
+
+ error:
+    iommu_enabled = 0;
+    iommu_hwdom_passthrough = false;
+    iommu_qinval = 0;
+    iommu_intremap = iommu_intremap_off;
+#ifndef iommu_intpost
+    iommu_intpost = false;
+#endif
+    return ret;
+}
+
+/* File: drivers/passthrough/x86/iommu.c, starting at line 33 */
+struct iommu_ops __ro_after_init iommu_ops;
+bool __initdata iommu_superpages = true;
+enum iommu_intremap __read_mostly iommu_intremap = iommu_intremap_full;
+bool __read_mostly iommu_intpost;
+
+/* File: drivers/video/vga.c, starting at line 16 */
+struct xen_vga_console_info vga_console_info;
+
+/* File: include/acpi/acglobal.h, starting at line 54 */
+#define ACPI_EXTERN
+#define ACPI_EXTERN extern
+ACPI_EXTERN struct acpi_table_fadt acpi_gbl_FADT;
+
+/* File: include/generated/autoconf.h, starting at line 59 */
+#define CONFIG_NR_CPUS 256
+#define CONFIG_XEN_SHSTK 1
+
+/* File: include/public/xen.h, starting at line 958 */
+#define xen_vga_console_info dom0_vga_console_info
+
+/* File: include/xen/cache.h, starting at line 18 */
+#define __ro_after_init __section(".data.ro_after_init")
+
+/* File: include/xen/compiler.h, starting at line 23 */
+#define inline        __inline__
+#define __section(s)      __used __attribute__((__section__(s)))
+#define __text_section(s) __attribute__((__section__(s)))
+#define __inline__ __inline__ __init
+#define __used         __attribute__((__used__))
+#define offsetof(a,b) __builtin_offsetof(a,b)
+
+/* File: include/xen/config.h, starting at line 90 */
+#define NR_CPUS CONFIG_NR_CPUS
+
+/* File: include/xen/const.h, starting at line 19 */
+#define __AC(X,Y)	(X##Y)
+#define _AC(X,Y)	__AC(X,Y)
+
+/* File: include/xen/init.h, starting at line 8 */
+#define __init            __text_section(".init.text")
+#define __initdata        __section(".init.data")
+
+/* File: include/xen/irq.h, starting at line 37 */
+#define _IRQ_GUEST              4 /* IRQ is handled by guest OS(es) */
+#define IRQ_GUEST               (1u<<_IRQ_GUEST)
+struct hw_interrupt_type {
+    const char *typename;
+    unsigned int (*startup)(struct irq_desc *desc);
+    void (*shutdown)(struct irq_desc *desc);
+    void (*enable)(struct irq_desc *desc);
+    void (*disable)(struct irq_desc *desc);
+    void (*ack)(struct irq_desc *desc);
+#ifdef CONFIG_X86
+    void (*end)(struct irq_desc *desc, u8 vector);
+#else
+    void (*end)(struct irq_desc *desc);
+#endif
+    void (*set_affinity)(struct irq_desc *desc, const cpumask_t *mask);
+};
+typedef struct irq_desc {
+    unsigned int status;        /* IRQ status */
+    hw_irq_controller *handler;
+    struct msi_desc   *msi_desc;
+    struct irqaction *action;   /* IRQ action list */
+    int irq;
+    spinlock_t lock;
+    struct arch_irq_desc arch;
+    cpumask_var_t affinity;
+
+    /* irq ratelimit */
+    s_time_t rl_quantum_start;
+    unsigned int rl_cnt;
+    struct list_head rl_link;
+} __cacheline_aligned irq_desc_t;
+#define irq_to_desc(irq)    (&irq_desc[irq])
+#define irq_shutdown_none irq_actor_none
+#define irq_disable_none irq_actor_none
+#define irq_enable_none irq_actor_none
+
+/* File: include/xen/kconfig.h, starting at line 23 */
+#define __ARG_PLACEHOLDER_1 0,
+#define config_enabled(cfg) _config_enabled(cfg)
+#define _config_enabled(value) __config_enabled(__ARG_PLACEHOLDER_##value)
+#define __config_enabled(arg1_or_junk) ___config_enabled(arg1_or_junk 1, 0)
+#define ___config_enabled(__ignored, val, ...) val
+#define IS_ENABLED(option) config_enabled(option)
+
+/* File: include/xen/kernel.h, starting at line 53 */
+#define container_of(ptr, type, member) ({                      \
+        typeof( ((type *)0)->member ) *__mptr = (ptr);          \
+        (type *)( (char *)__mptr - offsetof(type,member) );})
+
+/* File: include/xen/lib.h, starting at line 29 */
+#define ASSERT(p) do { if ( 0 && (p) ) {} } while (0)
+
+/* File: include/xen/list.h, starting at line 37 */
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD_READ_MOSTLY(name) \
+    struct list_head __read_mostly name = LIST_HEAD_INIT(name)
+#define list_entry(ptr, type, member) \
+    container_of(ptr, type, member)
+#define list_for_each_entry(pos, head, member)                          \
+    for (pos = list_entry((head)->next, typeof(*pos), member);          \
+         &pos->member != (head);                                        \
+         pos = list_entry(pos->member.next, typeof(*pos), member))
+
+/* File: include/xen/macros.h, starting at line 31 */
+#define BUILD_BUG_ON(cond) ({ _Static_assert(!(cond), "!(" #cond ")"); })
+
+/* File: include/xen/pdx.h, starting at line 218 */
+#define maddr_to_directmapoff(x) (x)
+
+/* File: include/xen/percpu.h, starting at line 9 */
+#define __DEFINE_PER_CPU(attr, type, name) \
+    attr __typeof__(type) per_cpu_ ## name
+#define DEFINE_PER_CPU(type, name) \
+    __DEFINE_PER_CPU(__section(".bss.percpu"), type, _ ## name)
+#define DEFINE_PER_CPU_READ_MOSTLY(type, name) \
+    __DEFINE_PER_CPU(__section(".bss.percpu.read_mostly"), type, _ ## name)
+
+/* File: include/xen/rcupdate.h, starting at line 90 */
+#define DEFINE_RCU_READ_LOCK(x) rcu_read_lock_t x
+
+/* File: include/xen/spinlock.h, starting at line 10 */
+#define SPINLOCK_CPU_BITS  12
+#define _LOCK_DEBUG { }
+#define SPIN_LOCK_UNLOCKED { { 0 }, SPINLOCK_NO_CPU, 0, _LOCK_DEBUG }
+#define DEFINE_SPINLOCK(l) spinlock_t l = SPIN_LOCK_UNLOCKED
+#define SPINLOCK_NO_CPU        ((1u << SPINLOCK_CPU_BITS) - 1)
+#define spin_lock_irqsave(l, f)                                 \
+    ({                                                          \
+        BUILD_BUG_ON(sizeof(f) != sizeof(unsigned long));       \
+        ((f) = _spin_lock_irqsave(l));                          \
+    })
+#define spin_unlock_irqrestore(l, f)  _spin_unlock_irqrestore(l, f)
+
+/* File: include/xen/stdbool.h, starting at line 4 */
+#define bool _Bool
+#define true 1
+
+/* File: include/xen/types.h, starting at line 25 */
+#define BITS_TO_LONGS(bits) \
+    (((bits)+BITS_PER_LONG-1)/BITS_PER_LONG)
+#define NULL ((void*)0)
+

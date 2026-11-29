@@ -1,0 +1,357 @@
+diff --git a/src/KallGraph.cpp b/src/KallGraph.cpp
+index a75a941..82601da 100644
+--- a/src/KallGraph.cpp
++++ b/src/KallGraph.cpp
+@@ -1,13 +1,19 @@
+ #include "SVF-FE/SVFIRBuilder.h"
+ #include "WPA/Andersen.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/Bitcode/BitcodeWriter.h"
++#include "llvm/IR/DebugInfoMetadata.h"
++#include "llvm/IR/GlobalVariable.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Verifier.h"
++#include "llvm/Support/FormatVariadic.h"
++#include "llvm/Support/JSON.h"
+ #include "llvm/Support/PrettyStackTrace.h"
+ #include "llvm/Support/Signals.h"
+ #include "llvm/Support/SourceMgr.h"
+ #include "llvm/Support/SystemUtils.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
+ #include <filesystem>
+@@ -47,7 +53,17 @@ static llvm::cl::opt<std::string> CallGraphPath("CallGraphPath",
+ static llvm::cl::opt<size_t> ThreadNum("ThreadNum", llvm::cl::desc("ThreadNum"),
+                                        llvm::cl::init(1));
+ 
++static llvm::cl::opt<std::string> WitnessOutput(
++    "WitnessOutput", llvm::cl::desc("Write candidate witness paths as JSON"),
++    llvm::cl::Required);
++
++using SiteWitnesses =
++    unordered_map<const CallInst *, unordered_map<const Function *, CandidateWitnesses>>;
++
++static SiteWitnesses candidateWitnesses;
++
+ struct LocalMaps {
++  SiteWitnesses witnesses;
+   unordered_map<const CallInst *, unordered_set<const Function *>>
+       localcallgraph;
+   unordered_map<const Function *, unordered_set<CallInst *>> localDepFuncs;
+@@ -270,6 +286,10 @@ void eachThread(SVFIR *pag, TaskContext &task) {
+                 task.local.localnewtargets.insert(func);
+               }
+               task.local.localcallgraph[icall].insert(func);
++              auto witness = res->witnesses.find(alias);
++              if (witness != res->witnesses.end()) {
++                task.local.witnesses[icall][func].merge(witness->second);
++              }
+             }
+           }
+         }
+@@ -316,6 +336,9 @@ public:
+     for (auto &data : thread_data_) {
+       for (auto &p : data.localcallgraph)
+         callgraph[p.first].insert(p.second.begin(), p.second.end());
++      for (auto &site : data.witnesses)
++        for (auto &candidate : site.second)
++          candidateWitnesses[site.first][candidate.first].merge(candidate.second);
+       for (auto &p : data.localDepFuncs)
+         GlobalDepFuncs[p.first].insert(p.second.begin(), p.second.end());
+       for (auto &p : data.localDepiCalls)
+@@ -439,6 +462,180 @@ void printCallGraph(string filename) {
+   }
+ }
+ 
++static json::Object sourcePosition(StringRef directory, StringRef file,
++                                   unsigned line, unsigned column,
++                                   const Function *function) {
++  auto path = std::filesystem::path(file.str());
++  if (path.is_relative()) {
++    path = std::filesystem::path(directory.str()) / path;
++  }
++  return json::Object{{"file", path.lexically_normal().string()},
++          {"line", line}, {"column", column},
++          {"function", function ? function->getName().str() : ""}};
++}
++
++static json::Value valuePosition(const Value *value) {
++  if (auto *inst = dyn_cast_or_null<Instruction>(value)) {
++    if (auto loc = inst->getDebugLoc()) {
++      return sourcePosition(loc->getDirectory(), loc->getFilename(),
++                            loc->getLine(), loc->getColumn(), inst->getFunction());
++    }
++  } else if (auto *func = dyn_cast_or_null<Function>(value)) {
++    if (auto *loc = func->getSubprogram()) {
++      return sourcePosition(loc->getDirectory(), loc->getFilename(),
++                            loc->getLine(), 0, func);
++    }
++  } else if (auto *global = dyn_cast_or_null<GlobalVariable>(value)) {
++    SmallVector<DIGlobalVariableExpression *, 1> expressions;
++    global->getDebugInfo(expressions);
++    for (const auto *expression : expressions) {
++      const auto *variable = expression->getVariable();
++      if (variable && variable->getFile() && !variable->getFilename().empty() &&
++          variable->getLine()) {
++        return sourcePosition(variable->getDirectory(), variable->getFilename(),
++                              variable->getLine(), 0, nullptr);
++      }
++    }
++  }
++  return nullptr;
++}
++
++static const Value *nodeValue(const PAGNode *node) {
++  return node->hasValue() ? node->getValue() : nullptr;
++}
++
++static const char *edgeKind(const PAGEdge *edge) {
++  if (!edge) {
++    return "Synthetic";
++  }
++  switch (edge->getEdgeKind()) {
++    case PAGEdge::Addr: return "Addr";
++    case PAGEdge::Copy: return "Copy";
++    case PAGEdge::Load: return "Load";
++    case PAGEdge::Store: return "Store";
++    case PAGEdge::Call: return "Call";
++    case PAGEdge::Ret: return "Ret";
++    case PAGEdge::Gep: return "Gep";
++    case PAGEdge::Phi: return "Phi";
++    case PAGEdge::Select: return "Select";
++    default: return "Other";
++  }
++}
++
++static json::Object stepJson(const WitnessStep &step) {
++  const auto *edge = step.edge;
++  const char *direction = "synthetic";
++  const Value *call = nullptr;
++  if (edge) {
++    if (edge->getSrcNode() == step.from && edge->getDstNode() == step.to) {
++      direction = "forward";
++    } else if (edge->getDstNode() == step.from && edge->getSrcNode() == step.to) {
++      direction = "backward";
++    } else {
++      direction = "shortcut";
++    }
++    if (auto *callEdge = dyn_cast<CallPE>(edge)) {
++      call = callEdge->getCallInst()->getCallSite();
++    } else if (auto *retEdge = dyn_cast<RetPE>(edge)) {
++      call = retEdge->getCallInst()->getCallSite();
++    }
++  }
++  const auto *value = edge ? edge->getValue() : nullptr;
++  auto location = valuePosition(value);
++  // SVF represents a global initializer as a Store whose associated value is
++  // the constant being stored. The destination identifies the initialized global.
++  if (edge && edge->getEdgeKind() == PAGEdge::Store && isa_and_nonnull<Constant>(value)) {
++    if (const auto *global =
++            dyn_cast_or_null<GlobalVariable>(nodeValue(edge->getDstNode()))) {
++      auto initializerLocation = valuePosition(global);
++      if (initializerLocation.kind() != json::Value::Null)
++        location = std::move(initializerLocation);
++    }
++  }
++  return json::Object{{"from", step.from->getId()},
++          {"to", step.to->getId()},
++          {"kind", edgeKind(edge)},
++          {"direction", direction},
++          {"location", std::move(location)},
++          {"call_site", valuePosition(call)},
++          {"from_location", valuePosition(nodeValue(step.from))},
++          {"to_location", valuePosition(nodeValue(step.to))}};
++}
++
++static unsigned indirectCallOrdinal(const CallInst &target) {
++  unsigned ordinal = 0;
++  for (const auto &block : *target.getFunction()) {
++    for (const auto &instruction : block) {
++      if (const auto *call = dyn_cast<CallInst>(&instruction)) {
++        if (call->isIndirectCall()) {
++          ++ordinal;
++          if (call == &target)
++            return ordinal;
++        }
++      }
++    }
++  }
++  llvm_unreachable("Witness site is not an indirect call");
++}
++
++static bool writeWitnesses() {
++  std::error_code error;
++  raw_fd_ostream out(WitnessOutput.getValue(), error);
++  if (error) {
++    errs() << "Cannot open witness output: " << error.message() << "\n";
++    return false;
++  }
++  // Write one candidate at a time. Large whole-program runs must not
++  // retain a second in-memory copy of the entire witness graph as JSON.
++  json::OStream json(out);
++  json.object([&] {
++    json.attributeArray("sites", [&] {
++      for (const auto &site : callgraph) {
++        const auto *call = site.first;
++        auto witnesses = candidateWitnesses.find(call);
++        json.object([&] {
++          json.attribute("module", call->getModule()->getModuleIdentifier());
++          json.attribute("function", call->getFunction()->getName());
++          json.attribute("ordinal", indirectCallOrdinal(*call));
++          json.attribute("location", valuePosition(call));
++          json.attributeArray("targets", [&] {
++            vector<const Function *> functions(site.second.begin(), site.second.end());
++            std::sort(functions.begin(), functions.end(), [](const Function *a, const Function *b) {
++              return a->getName() < b->getName();
++            });
++            for (auto *func : functions) {
++              const CandidateWitnesses *record = nullptr;
++              if (witnesses != candidateWitnesses.end()) {
++                auto found = witnesses->second.find(func);
++                if (found != witnesses->second.end())
++                  record = &found->second;
++              }
++              json.object([&] {
++                json.attribute("name", func->getName());
++                json.attribute("definition", valuePosition(func));
++                json.attribute("truncated", record && record->truncated);
++                json.attributeArray("paths", [&] {
++                  if (record) {
++                    for (const auto &path : record->paths) {
++                      json.array([&] {
++                        for (const auto &step : path)
++                          json.value(stepJson(step));
++                      });
++                    }
++                  }
++                });
++              });
++            }
++          });
++        });
++      }
++    });
++  });
++  out << '\n';
++  out.flush();
++  return !out.has_error();
++}
++
+ int main(int argc, char **argv) {
+   int arg_num = 0;
+   char **arg_value = new char *[argc];
+@@ -507,5 +704,5 @@ int main(int argc, char **argv) {
+   }
+   log_time("analysis done", fout);
+   fout.close();
+-  return 0;
++  return writeWitnesses() ? 0 : 1;
+ }
+diff --git a/src/include/KallGraphAlgo.hpp b/src/include/KallGraphAlgo.hpp
+index edc14aa..b30b07c 100644
+--- a/src/include/KallGraphAlgo.hpp
++++ b/src/include/KallGraphAlgo.hpp
+@@ -3,6 +3,7 @@
+ #include "Util.hpp"
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ using namespace SVF;
+ using namespace std;
+@@ -15,6 +16,25 @@ public:
+   PNwithOffset(s64_t os, bool cf) : offset(os), curFlow(cf) {}
+ };
+ 
++struct WitnessStep {
++  PAGNode *from;
++  PAGNode *to;
++  PAGEdge *edge;
++
++  bool operator==(const WitnessStep &other) const {
++    return from == other.from && to == other.to && edge == other.edge;
++  }
++};
++
++struct CandidateWitnesses {
++  static constexpr size_t Limit = 32;
++  vector<vector<WitnessStep>> paths;
++  bool truncated = false;
++
++  void add(const vector<WitnessStep> &path);
++  void merge(const CandidateWitnesses &other);
++};
++
+ class Algo {
+ public:
+   unordered_set<PAGEdge *> visitedEdges;
+@@ -22,6 +42,8 @@ public:
+   map<s64_t, unordered_set<PAGNode *>> Aliases;
+   SVFIR *pag;
+   bool taken = false;
++  vector<WitnessStep> witnessStack;
++  unordered_map<PAGNode *, CandidateWitnesses> witnesses;
+   PAGNode *taskNode;
+   unordered_set<NodeID> BlockedNodes;
+   unordered_set<PAGNode *> visitedicalls;
+@@ -39,4 +61,4 @@ public:
+   void ComputeAlias(PAGNode *cur, bool state);
+ };
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/lib/KallGraphAlgo.cpp b/src/lib/KallGraphAlgo.cpp
+index 6c257a0..64754a2 100644
+--- a/src/lib/KallGraphAlgo.cpp
++++ b/src/lib/KallGraphAlgo.cpp
+@@ -1,4 +1,23 @@
+ #include "../include/KallGraphAlgo.hpp"
++#include <algorithm>
++
++void CandidateWitnesses::add(const vector<WitnessStep> &path) {
++  if (find(paths.begin(), paths.end(), path) != paths.end()) {
++    return;
++  }
++  if (paths.size() == Limit) {
++    truncated = true;
++    return;
++  }
++  paths.push_back(path);
++}
++
++void CandidateWitnesses::merge(const CandidateWitnesses &other) {
++  truncated |= other.truncated;
++  for (const auto &path : other.paths) {
++    add(path);
++  }
++}
+ 
+ bool Algo::ifValidForTypebasedShortcut(PAGEdge *edge, u32_t threshold) {
+   if (edge->getSrcNode()->getType()) {
+@@ -41,7 +60,10 @@ void Algo::Prop(PAGNode *nxt, PAGEdge *eg, bool state, PAGNode *icall) {
+   if (icall && !visitedicalls.insert(icall).second) {
+     return;
+   }
++  auto *from = witnessStack.empty() ? taskNode : witnessStack.back().to;
++  witnessStack.push_back({from, nxt, eg});
+   ComputeAlias(nxt, state);
++  witnessStack.pop_back();
+   if (icall) {
+     visitedicalls.erase(icall);
+   }
+@@ -81,7 +103,11 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
+   }
+ 
+   if (HistoryAwareStack.size() == 1) {
+-    Aliases[HistoryAwareStack.top()->offset].insert(cur);
++    const auto offset = HistoryAwareStack.top()->offset;
++    Aliases[offset].insert(cur);
++    if (offset == 0 && cur->hasValue() && isa<Function>(cur->getValue())) {
++      witnesses[cur].add(witnessStack);
++    }
+   }
+ 
+   if (cur->hasOutgoingEdges(PAGEdge::Load)) {
